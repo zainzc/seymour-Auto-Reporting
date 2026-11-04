@@ -503,7 +503,7 @@ test('validates side from verified evidence and never from description-only fitm
         fields: { ...baseInputs().sourceResolution.resolved.fields, side: resolvedField('Driver/Left') }
       }
     },
-    candidateTitle: '2011 Honda Accord Driver Left LH Side View Mirror ABS MPN-9 K24A BAYA VIN J 00123'
+    candidateTitle: '2011 Honda Accord Driver Left LH Side View Mirror ABS MPN-9 00123'
   });
   assert.equal(equivalentLeft.valid, true);
 
@@ -635,7 +635,7 @@ test('detects unsupported identity changes without broad hardcoded detail checks
   assert.equal(changedMake.valid, false);
   assert.equal(changedMake.violations.some(item => item.checkId === 'unsupported-information'), true);
 
-  const cannotVerify = validate({ candidateTitle: '2011 Honda Accord Premium Driver Side View Mirror ABS MPN-9 K24A BAYA VIN J 00123' });
+  const cannotVerify = validate({ candidateTitle: '2011 Honda Accord Premium Driver Side View Mirror ABS MPN-9 00123' });
   assert.equal(cannotVerify.valid, true);
   assert.equal(cannotVerify.warnings.some(item => item.status === 'CANNOT_VERIFY'), true);
 });

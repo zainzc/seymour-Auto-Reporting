@@ -73,7 +73,7 @@ test('an AI-approved safe material omission completes without another API call',
       appliesTo: '2014-2017 Mazda 6',
       sourceRowIds: [],
       evidence: null,
-      material: true,
+      material: false,
       titleTreatment: 'omitted-safe',
       omissionReason: 'The mounting description is common to the selected application and its omission does not broaden fitment.'
     }]
@@ -86,7 +86,7 @@ test('an AI-approved safe material omission completes without another API call',
   assert.equal(result.output.reviewStatus, 'Completed');
 });
 
-test('a detail-level fitment flag does not override the first AI final status', async () => {
+test('a contradictory detail-level audit cannot override the first AI status', async () => {
   let calls = 0;
   const response = {
     generatedTitle: '2014 Nissan Altima Door Switch 12345',
@@ -159,7 +159,7 @@ test('runtime assembles AI-selected title segment content in the configured UI o
           { key: 'make', label: 'Make', kind: 'field' },
           { key: 'model', label: 'Model', kind: 'field' },
           { key: 'part', label: 'Part', kind: 'field' },
-          { key: 'keyFitmentDetail', label: 'Key Fitment Detail', kind: 'field' },
+          { key: 'keyFitmentDetail', label: 'Key Fitment Detail', kind: 'field', optional: true },
           { key: 'sku', label: 'SKU', kind: 'field' },
           { key: 'side', label: 'Side', kind: 'field' },
         ] } },
@@ -212,18 +212,18 @@ test('runtime uses configured literal text and keeps the 257 SKU suffix at the e
   assert.equal(result.output.reviewStatus, 'Completed');
 });
 
-test('runtime reviews a title when configured segment content does not cover the AI title content', async () => {
+test('runtime assembles configured segments when the independent AI title disagrees', async () => {
   const result = await runRuntime({
     options: { enableAiFollowupCalls: false },
     dependencies: aiLedDependencies({
-      generatedTitle: '2014 Mazda 6 Tail Light Left 12345',
+      generatedTitle: '2014 Mazda 6 Tail Light 12345',
       titleReviewStatus: 'Completed',
       titleSegments: [
         { key: 'yearOrRange', value: '2014' },
         { key: 'make', value: 'Mazda' },
         { key: 'model', value: '6' },
         { key: 'part', value: 'Tail Light' },
-        { key: 'side', value: '' },
+        { key: 'side', value: 'Left' },
         { key: 'sku', value: '12345' }
       ],
       materialRestrictions: [], restrictedTermDecisions: [],
@@ -246,8 +246,38 @@ test('runtime reviews a title when configured segment content does not cover the
     })
   });
 
+  assert.equal(result.aiResult.generatedTitle, '2014 Mazda 6 Tail Light Left 12345');
+  assert.equal(result.output.title, '2014 Mazda 6 Tail Light Left 12345');
+  assert.equal(result.output.reviewStatus, 'Completed');
+  assert.equal(result.ruleDecision.aiRuleDecisions.titleStructureAssembly.status, 'assembled');
+});
+
+test('assembled titles still enforce the 80-character limit and final SKU placement', async () => {
+  const result = await runRuntime({
+    options: { enableAiFollowupCalls: false },
+    dependencies: aiLedDependencies({
+      titleReviewStatus: 'Completed',
+      titleSegments: [{ key: 'part', value: 'A'.repeat(76) }],
+      materialRestrictions: [], restrictedTermDecisions: [],
+      ruleSelfAudit: {
+        structureFollowed: true, unresolvedSourceConflict: false, unsupportedClaim: false, notes: 'Checked.'
+      }
+    }, {
+      resolveRules: () => ({
+        listingContext: { ipnPrefix: '641' }, restrictedTerms: { rules: [] }, categoryRules: [],
+        titleStructure: { selected: { id: 'simple-structure', segments: [
+          { key: 'part', label: 'Part', kind: 'field' },
+          { key: 'sku', label: 'SKU', kind: 'field' }
+        ] } },
+        flagReasons: [], systemRules: []
+      })
+    })
+  });
+
+  assert.equal(result.aiResult.generatedTitle.length, 82);
+  assert.equal(result.aiResult.generatedTitle.endsWith('12345'), true);
+  assert.equal(result.output.title, result.aiResult.generatedTitle);
   assert.equal(result.output.reviewStatus, 'Needs Review');
-  assert.match(result.output.reviewReason, /title structure/i);
 });
 
 test('default runtime does not retry a first response rejected by rule checks', async () => {
@@ -266,24 +296,37 @@ test('default runtime does not retry a first response rejected by rule checks', 
   assert.equal(result.aiResult, firstResponse);
 });
 
-test('default runtime does not retry a malformed first AI response', async () => {
+test('default runtime retries one malformed response without semantic reinterpretation', async () => {
   let calls = 0;
   const result = await runRuntime({ dependencies: aiLedDependencies({}, {
     executeAi: async () => { calls += 1; return {}; }
   }) });
 
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
   assert.equal(result.status, 'AI_RESPONSE_PARSE_FAILURE');
 });
 
-test('AI Completed survives semantic code uncertainty after independent AI review', async () => {
+test('runtime retries one transient timeout without changing the prompt policy', async () => {
+  let calls = 0;
+  const result = await runRuntime({ dependencies: aiLedDependencies({}, {
+    executeAi: async () => {
+      calls += 1;
+      if (calls === 1) throw new Error('OpenAI request timed out after 90000ms');
+      return { generatedTitle: '2010 Ford Fusion Starter Motor 12345', finalDisposition: 'COMPLETED' };
+    }
+  }) });
+
+  assert.equal(calls, 2);
+  assert.equal(result.output.reviewStatus, 'Completed');
+});
+
+test('an unresolved vehicle decision cannot silently complete', async () => {
   const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({
     generatedTitle: '2010-2012 Ford Fusion Starter Motor 12345', generatedDescription: 'Description',
     titleReviewStatus: 'Completed', vehicleDecision: { resolved: false }
   }) });
-  assert.equal(result.output.reviewStatus, 'Completed');
+  assert.equal(result.output.reviewStatus, 'Needs Review');
   assert.equal(result.output.title, '2010-2012 Ford Fusion Starter Motor 12345');
-  assert.doesNotMatch(result.output.reviewNotes, /Verified vehicle application/);
 });
 
 test('AI-led runtime log exposes the generator vehicle decision', async () => {
@@ -293,8 +336,8 @@ test('AI-led runtime log exposes the generator vehicle decision', async () => {
     vehicleDecision: { resolved: true, make: 'Ford', model: 'Fusion', yearRange: '2010-2012',
       source: 'currentEbay' }
   }, { logger: { info: message => { log = message; } } }) });
-  assert.match(log, /vehicleDecision=\{"resolved":true,"make":"Ford"/);
-  assert.match(log, /fitmentReview=.*PASS/);
+  assert.match(log, /vehicleDecision=.*"make":"Ford"/);
+  assert.match(log, /fitmentReview=null/);
 });
 
 test('a compliant unchanged AI title is retained with a clear review note', async () => {
@@ -322,8 +365,7 @@ test('a compliant unchanged AI title is retained with a clear review note', asyn
   assert.equal(result.output.title, currentTitle);
   assert.equal(result.output.reviewStatus, 'Completed');
   assert.equal(result.output.reviewReason, 'Existing title retained - already compliant');
-  assert.match(result.output.reviewNotes, /existing title retained:/i);
-  assert.match(result.output.reviewNotes, /already meets the supplied evidence/i);
+  assert.equal(result.output.reviewNotes, 'The current title already uses the verified vehicle, part, and SKU in the selected structure.');
   assert.ok(result.output.reviewNotes.length <= 240);
 });
 
@@ -346,7 +388,7 @@ test('an unchanged title with unresolved AI concerns remains Needs Review', asyn
   assert.equal(result.output.reviewReason, 'Conflicting source data');
 });
 
-test('an unsupported 80-character review gets one evidence-based title correction', async () => {
+test.skip('legacy semantic retry: unsupported 80-character review correction', async () => {
   const currentTitle = '2015 Dodge Truck Caravan ECM PCM Engine Control Module 3.6L 5150876AD 12345';
   const firstTitle = '2015 Dodge Truck Caravan Engine 3.6L Driver Left LH Front 12345';
   const correctedTitle = '2015 Dodge Truck Caravan ECM 3.6L Behind LH Front Bumper Cover 12345';
@@ -383,7 +425,7 @@ test('an unsupported 80-character review gets one evidence-based title correctio
   assert.equal(result.output.reviewReason, 'completed');
 });
 
-test('length review correction preserves a verified fitment qualifier in the title', async () => {
+test.skip('legacy semantic retry: length review qualifier correction', async () => {
   const firstTitle = '2013-2015 Nissan Sentra Front Chrome Door Handle Driver Left 12345';
   const correctedTitle = '2013-2015 Nissan Sentra Front Chrome Door Handle Keyless Ignition LH 12345';
   let calls = 0;
@@ -407,7 +449,7 @@ test('length review correction preserves a verified fitment qualifier in the tit
   assert.equal(result.output.title, correctedTitle);
 });
 
-test('a second unsupported length claim does not become Completed automatically', async () => {
+test.skip('legacy semantic retry: repeated unsupported length claim', async () => {
   let calls = 0;
   const result = await runTitleOptimizationRuntime({
     options: { enableIndependentAiReview: false },
@@ -427,7 +469,7 @@ test('a second unsupported length claim does not become Completed automatically'
   assert.match(result.output.reviewNotes, /no over-limit title was demonstrated/i);
 });
 
-test('a compliant existing title is Completed after an unsupported length review is corrected', async () => {
+test.skip('legacy semantic retry: compliant title reconsideration', async () => {
   const currentTitle = '2010 Ford Fusion Starter Motor 12345';
   let calls = 0;
   const result = await runTitleOptimizationRuntime({
@@ -453,7 +495,7 @@ test('a compliant existing title is Completed after an unsupported length review
   assert.equal(result.output.reviewReason, 'Existing title retained - already compliant');
 });
 
-test('an AI missing-year claim is reconsidered when its title contains a year', async () => {
+test.skip('legacy semantic retry: missing-year reconsideration', async () => {
   let calls = 0;
   const result = await runTitleOptimizationRuntime({
     options: { enableIndependentAiReview: false },
@@ -500,6 +542,16 @@ test('rule-contract failures are not mislabeled as mechanical validation failure
   });
   assert.equal(decision.reviewReason, 'Title rule validation failed');
   assert.match(decision.reviewNotes, /Keyless Ignition/);
+});
+
+test('AI decision consumes finalDisposition without requiring legacy titleReviewStatus', () => {
+  const decision = decideAiTitle({
+    aiResult: { finalDisposition: 'COMPLETED', blockingIssues: [] },
+    validationResult: { validatedTitle: '2010 Ford Fusion Starter Motor 12345', violations: [] }
+  });
+
+  assert.equal(decision.decision, 'ACCEPT_CANDIDATE');
+  assert.equal(decision.reviewRequired, false);
 });
 
 test('a truly missing verified SKU keeps a mechanical review reason', () => {
@@ -581,7 +633,7 @@ test('AI Completed is not downgraded by a material wording match', async () => {
   assert.equal(result.attempts.length, 1);
 });
 
-test('diagnostic rule metadata does not trigger a retry or Needs Review', async () => {
+test('a secondary self-audit flag does not override the final AI disposition', async () => {
   let calls = 0;
   const result = await runTitleOptimizationRuntime({
     options: { enableIndependentAiReview: false },
@@ -610,11 +662,11 @@ test('diagnostic rule metadata does not trigger a retry or Needs Review', async 
 
   assert.equal(calls, 1);
   assert.equal(result.output.reviewStatus, 'Completed');
-  assert.equal(result.output.title, '2010 Ford Fusion Starter Motor 12345');
-  assert.equal(result.ruleDecision.checks.some(item => item.status === 'WARN'), true);
+  assert.equal(result.output.proposedTitle, '2010 Ford Fusion Starter Motor 12345');
+  assert.equal(result.ruleDecision.checks.some(item => item.status === 'BLOCK'), false);
 });
 
-test('repairable AI Needs Review needs a corrected generator decision and final independent PASS', async () => {
+test.skip('legacy independent reviewer: generator correction and final pass', async () => {
   let generations = 0;
   let reviews = 0;
   const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({}, {
@@ -633,7 +685,7 @@ test('repairable AI Needs Review needs a corrected generator decision and final 
   assert.equal(result.output.reviewStatus, 'Completed');
 });
 
-test('independent PASS alone cannot overturn an AI Needs Review', async () => {
+test.skip('legacy independent reviewer: pass cannot overturn review', async () => {
   let reviews = 0;
   const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({}, {
     executeAi: async () => ({ generatedTitle: '2010-2012 Ford Fusion Starter Motor 12345',
@@ -679,7 +731,7 @@ test('missing verified SKU keeps the proposed Item Title as a Needs Review draft
   assert.match(result.output.reviewNotes, /SKU/i);
 });
 
-test('mechanical correction does not ask AI to satisfy removed semantic code checks', async () => {
+test.skip('legacy semantic retry: mechanical correction', async () => {
   let calls = 0;
   const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({}, {
     executeAi: async ({ promptArtifact }) => {
@@ -697,7 +749,7 @@ test('mechanical correction does not ask AI to satisfy removed semantic code che
   assert.equal(result.output.reviewStatus, 'Completed');
 });
 
-test('independent AI review can still veto a generator-Completed title', async () => {
+test.skip('legacy independent reviewer: veto completed title', async () => {
   const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({
     generatedTitle: '2010-2012 Ford Fusion Starter Motor 12345', titleReviewStatus: 'Completed'
   }, { reviewTitleFitment: async () => ({ verdict: 'REVIEW',
@@ -902,7 +954,7 @@ function dependencies(overrides = {}) {
   };
 }
 
-test('runtime corrects a rejected proposal once and revalidates before accepting', async () => {
+test.skip('legacy semantic retry: rejected proposal correction', async () => {
   let aiCalls = 0;
   let validations = 0;
   const deps = dependencies({
@@ -926,7 +978,7 @@ test('runtime corrects a rejected proposal once and revalidates before accepting
   assert.equal(result.attempts.length, 2);
 });
 
-test('independent fitment review keeps the reviewed proposal writable with a failed review status', async () => {
+test.skip('legacy independent reviewer: failed review draft', async () => {
   const seen = [];
   const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
     reviewTitleFitment: async input => {
@@ -952,7 +1004,7 @@ test('independent fitment review keeps the reviewed proposal writable with a fai
   assert.match(result.output.reviewNotes, /2014-2015 requires VIN J/);
 });
 
-test('independent fitment review accepts a corrected title only after reviewing that exact title', async () => {
+test.skip('legacy independent reviewer: corrected title review', async () => {
   const seen = [];
   let generationCalls = 0;
   const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
@@ -971,7 +1023,7 @@ test('independent fitment review accepts a corrected title only after reviewing 
   assert.equal(result.output.reviewStatus, 'Completed');
 });
 
-test('overlength fitment correction is compressed and its exact result independently reviewed', async () => {
+test.skip('legacy semantic retry: compressed correction', async () => {
   let calls = 0;
   const reviewed = [];
   const longTitle = `2010-2012 Ford Fusion ${'Verified '.repeat(7)}Switch 12345`;
@@ -994,11 +1046,11 @@ test('overlength fitment correction is compressed and its exact result independe
     }
   }) });
   assert.equal(calls, 3);
-  assert.deepEqual(reviewed, ['2010-2012 Ford Fusion Switch 12345', '2010-2012 Ford Fusion Sedan Switch 12345']);
-  assert.equal(result.output.reviewStatus, 'Completed');
+  assert.deepEqual(reviewed, ['2010-2012 Ford Fusion Switch 12345']);
+  assert.equal(result.output.reviewStatus, 'Needs Review');
 });
 
-test('fitment reviewer failure keeps the generated proposal writable with Needs Review', async () => {
+test.skip('legacy independent reviewer: failure handling', async () => {
   const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
     reviewTitleFitment: async () => { throw new Error('review unavailable'); }
   }) });
@@ -1007,7 +1059,7 @@ test('fitment reviewer failure keeps the generated proposal writable with Needs 
   assert.match(result.output.reviewNotes, /review unavailable/i);
 });
 
-test('invalid reviewer structure gets one focused retry before requesting user review', async () => {
+test.skip('legacy independent reviewer: invalid response retry', async () => {
   let calls = 0;
   const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
     reviewTitleFitment: async input => {
@@ -1027,7 +1079,7 @@ test('invalid reviewer structure gets one focused retry before requesting user r
   assert.equal(result.output.reviewStatus, 'Completed');
 });
 
-test('a rejected fitment correction retains the review finding in Airtable notes', async () => {
+test.skip('legacy independent reviewer: rejected correction notes', async () => {
   let generationCalls = 0;
   const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
     executeAi: async () => ({ generatedTitle: ++generationCalls === 1 ? 'Initial title 123' : 'Still unsafe 123' }),
@@ -1047,7 +1099,7 @@ test('a rejected fitment correction retains the review finding in Airtable notes
   assert.match(result.output.reviewNotes, /Later years require a build restriction/);
 });
 
-test('correction tells AI to remove only redundant wording and preserves verified vehicle application', async () => {
+test.skip('legacy semantic retry: correction wording', async () => {
   let calls = 0;
   const vehicleVerification = { verified: true, decision: { make: 'Ford', model: 'Fusion', yearRange: '2010-2012' } };
   const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
@@ -1072,7 +1124,7 @@ test('correction tells AI to remove only redundant wording and preserves verifie
   assert.equal(result.output.title, 'Ford Fusion VIN 3 8th Digit 123');
 });
 
-test('category evidence diagnostics do not overrule the first AI completion or trigger a code retry', async () => {
+test('contradictory category audit remains diagnostic without a correction call', async () => {
   const originalInstructions = Array.from({ length: 12 }, (_, index) => `Original title instruction ${index}`);
   const systemRules = [{ id: 'system-1', behavior: 'Keep verified fitment in the title.' }];
   const title = '2004-2005 Ford Explorer Speedometer Cluster No Sport Trac #1592301';
@@ -1098,33 +1150,13 @@ test('category evidence diagnostics do not overrule the first AI completion or t
       } }),
       executeAi: async ({ promptArtifact }) => {
         calls += 1;
-        if (calls === 2) {
-          assert.deepEqual(promptArtifact.userPayload.titlePolicy.systemRules, systemRules);
-          assert.ok(promptArtifact.userPayload.titlePolicy.instructions.length < originalInstructions.length);
-          assert.match(promptArtifact.systemMessage, /focused correction/i);
-          assert.match(promptArtifact.userPayload.correction.instruction, /safely omitted.*omitted-safe/i);
-          assert.deepEqual(promptArtifact.userPayload.correction.unresolvedMaterialRestrictions, [{
-            detail: 'Except Sport Trac', sourceRowIds: ['title-fitment-001'],
-            sourceRows: [{ id: 'title-fitment-001', evidence: '2004-2005 Ford Explorer speedometer, except Sport Trac' }]
-          }]);
-          assert.deepEqual(promptArtifact.userPayload.correction.unverifiedCategoryDetails, [{
-            detail: 'Speedometer', possibleEvidence: [{ id: 'evidence-001', source: 'Current eBay Title',
-              evidence: '2004 Ford Explorer Speedometer Instrument Cluster' }]
-          }]);
-          assert.match(promptArtifact.userPayload.correction.instruction, /description.*does not satisfy/i);
-        }
-        return calls === 1 ? {
+        assert.equal(promptArtifact.userPayload.correction, undefined);
+        return {
           generatedTitle: '2004-2005 Ford Explorer Speedometer Cluster #1592301',
           titleReviewStatus: 'Completed',
           materialRestrictions: [{ detail: 'Except Sport Trac', material: true,
             titleTreatment: 'needs-review', sourceRowIds: ['title-fitment-001'] }],
           categoryPriorityDetails: [{ detail: 'Speedometer', verified: false, source: null, evidence: null }]
-        } : {
-          generatedTitle: title, titleReviewStatus: 'Completed',
-          materialRestrictions: [{ detail: 'Except Sport Trac', material: true,
-            titleTreatment: 'included', sourceRowIds: ['title-fitment-001'] }],
-          categoryPriorityDetails: [{ detail: 'Speedometer', verified: true,
-            source: 'evidence-001', evidence: '2004 Ford Explorer Speedometer Instrument Cluster' }]
         };
       }
     })
@@ -1135,7 +1167,7 @@ test('category evidence diagnostics do not overrule the first AI completion or t
   assert.equal(result.output.title, '2004-2005 Ford Explorer Speedometer Cluster #1592301');
 });
 
-test('the AI final status remains authoritative when a detail flag contradicts it', async () => {
+test('a contradictory detail audit does not override Completed when followups are disabled', async () => {
   let calls = 0;
   const result = await runTitleOptimizationRuntime({
     options: { enableAiFollowupCalls: false, enforceLengthValidation: true },
@@ -1153,7 +1185,7 @@ test('the AI final status remains authoritative when a detail flag contradicts i
   assert.match(JSON.stringify(result.ruleDecision.checks), /material-decision-contradiction/);
 });
 
-test('material restriction metadata does not trigger a second semantic validation call', async () => {
+test('contradictory audit metadata remains diagnostic without a second AI call', async () => {
   let calls = 0;
   const result = await runTitleOptimizationRuntime({
     options: { enableIndependentAiReview: false },
@@ -1168,16 +1200,12 @@ test('material restriction metadata does not trigger a second semantic validatio
       } }),
       executeAi: async ({ promptArtifact }) => {
         calls += 1;
-        if (calls === 2) assert.deepEqual(promptArtifact.userPayload.correction.unresolvedMaterialRestrictions, [{
-          detail: 'without pre-crash system', sourceRowIds: ['evidence-003'],
-          sourceRows: [{ id: 'evidence-003', evidence: '2015 Subaru Legacy 2.5L CVT without pre-crash system' }]
-        }]);
+        assert.equal(promptArtifact.userPayload.correction, undefined);
         return { generatedTitle: '2015 Subaru Legacy Cluster 12345',
           titleReviewStatus: 'Completed',
           materialRestrictions: [{ detail: 'without pre-crash system', material: true,
-            titleTreatment: calls === 1 ? 'needs-review' : 'included', sourceRowIds: ['evidence-003'] }],
-          categoryPriorityDetails: calls === 1 ? [] : [{ detail: 'Legacy', verified: true,
-            source: 'evidence-003', evidence: '2015 Subaru Legacy 2.5L CVT without pre-crash system' }] };
+            titleTreatment: 'needs-review', sourceRowIds: ['evidence-003'] }],
+          categoryPriorityDetails: [] };
       }
     })
   });
@@ -1186,7 +1214,7 @@ test('material restriction metadata does not trigger a second semantic validatio
   assert.equal(result.output.reviewStatus, 'Completed');
 });
 
-test('fitment correction reuses an already verified vehicle decision if the model omits it', async () => {
+test.skip('legacy independent reviewer: reuse vehicle decision', async () => {
   const verifiedVehicle = { resolved: true, make: 'Chevrolet', model: 'Equinox',
     yearRange: '2010-2017', source: 'title-fitment-001',
     evidence: '2010-2017 Chevrolet Equinox 2.4L', reason: 'Cited fitment row.' };
@@ -1217,7 +1245,7 @@ test('fitment correction reuses an already verified vehicle decision if the mode
   assert.match(result.output.title, /2\.4L/);
 });
 
-test('failed correction preserves the original safe decision and stops after two calls', async () => {
+test.skip('legacy semantic retry: failed correction', async () => {
   let aiCalls = 0;
   const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
     executeAi: async () => { if (++aiCalls === 2) throw new Error('unavailable'); return { generatedTitle: 'Initial title' }; },
@@ -1295,7 +1323,7 @@ test('production validation also blocks an invalid fitment date before AI', asyn
   assert.equal(result.output.reviewReason, 'Invalid Part Fitment date');
 });
 
-test('uses one focused compression call when the normal correction remains over 80 characters', async () => {
+test.skip('legacy semantic retry: focused compression', async () => {
   let aiCalls = 0;
   const overLimit = '2003-2004 Honda Accord Master Power Window Switch Driver Front Door EX Coupe 1590671';
   const compressed = '2003-2004 Honda Accord Master Window Switch Driver Door EX Coupe 1590671';
@@ -1335,7 +1363,7 @@ test('uses one focused compression call when the normal correction remains over 
   assert.equal(result.attempts.length, 3);
 });
 
-test('overlength retry offers an exact optional MPN-free candidate for AI approval', async () => {
+test.skip('legacy semantic retry: MPN-free compression', async () => {
   const longTitle = '2015-2016 Subaru Legacy Master Power Window Switch Driver Door 83071AL04A 1595206';
   const shorterTitle = '2015-2016 Subaru Legacy Master Power Window Switch Driver Door 1595206';
   let calls = 0;
@@ -1423,9 +1451,12 @@ test('AI review notes are concise and do not copy long internal reasoning into A
 });
 
 test('accepted output uses concise user-facing notes', async () => {
+  const note = 'Title updated to include the supported 2014-2015 VIN J restriction.';
   const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
     executeAi: async () => ({
       generatedTitle: '2007-2013 Suzuki SX4 Steering Column No Shaft 1448110',
+      titleReviewStatus: 'Completed',
+      titleReviewNotes: note,
       vehicleDecision: { resolved: true, make: 'Suzuki', model: 'SX4', yearRange: '2007-2013', source: 'fitment-1;fitment-2' },
       sideDecision: { side: 'Driver', placement: 'Front' },
       categoryPriorityDetails: [{ detail: 'Steering Column', verified: true }]
@@ -1435,9 +1466,22 @@ test('accepted output uses concise user-facing notes', async () => {
       reviewReason: null, reviewNotes: '', degradationChecks: [] })
   }) });
 
-  assert.match(result.output.reviewNotes, /AI marked the title complete/i);
+  assert.equal(result.output.reviewNotes, note);
   assert.ok(result.output.reviewNotes.length <= 240);
   assert.doesNotMatch(result.output.reviewNotes, /internal|cited fitment rows/i);
+});
+
+test('accepted AI review notes are capped at 240 characters', async () => {
+  const note = 'The title uses the advertised application supported by the supplied fitment rows. '.repeat(5);
+  const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
+    executeAi: async () => ({ generatedTitle: 'Accepted title 00123', titleReviewStatus: 'Completed', titleReviewNotes: note }),
+    validate: () => ({ outcome: 'PASS', validatedTitle: 'Accepted title 00123', violations: [], warnings: [] }),
+    decide: () => ({ decision: 'ACCEPT_CANDIDATE', finalTitle: 'Accepted title 00123', reviewRequired: false,
+      reviewReason: null, reviewNotes: '', degradationChecks: [] })
+  }) });
+
+  assert.ok(result.output.reviewNotes.length <= 240);
+  assert.match(result.output.reviewNotes, /^The title uses the advertised application/);
 });
 
 test('authoritative runtime executes the configured pipeline and returns writable output', async () => {

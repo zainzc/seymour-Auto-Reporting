@@ -20,6 +20,15 @@ test('only the selected Airtable Run Log record button is active when retries sh
   assert.match(html, /selectQuickBooksRun\('\$\{encodeURIComponent\(run\.recordId\)\}'\)/);
 });
 
+test('changing run day selects the newest main run or newest retry fallback', () => {
+  const selectorStart = html.indexOf('function selectQuickBooksRunDay');
+  const selectorEnd = html.indexOf('function selectQuickBooksRun(', selectorStart);
+  const daySelector = html.slice(selectorStart, selectorEnd);
+
+  assert.match(daySelector, /filter\(item => !item\.isRetry\)/);
+  assert.match(daySelector, /Date\.parse\(b\.startedAt \|\| ''\) - Date\.parse\(a\.startedAt \|\| ''\)/);
+});
+
 test('processing totals replace provisional Run Log summary counters', () => {
   assert.match(html, /id="qb-import-summary"/);
   assert.match(html, /id="qb-selected-run-imported"/);

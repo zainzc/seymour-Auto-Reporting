@@ -41,10 +41,10 @@ const CLICKUP_CANCELED_STATUS = 'CANCELED';
 const CLICKUP_ISSUE_STATUS = 'ISSUE';
 const CLICKUP_DELIVERY_COMPLETE_STATUS = 'COMPLETE';
 const CLICKUP_COMPLETED_STATUS_TOKENS = ['COMPLETE', 'COMPLETED', 'CLOSED', 'DONE', 'RESOLVED'];
-const PRIORITY_SHIP_VIA = new Set(['DELIVERY', 'PICK-UP', 'CHECK PART', 'RCD', 'CDC', 'FREIGHT', 'FLATRATEFREIGHT']);
+const PRIORITY_SHIP_VIA = new Set(['DELIVERY', 'PICK-UP', 'CHECK PART', 'RCD', 'CDC', 'FREIGHT', 'FLATRATEFREIGHT', 'PRP']);
 const PRIORITY_DUE_DATE_SHIP_VIA = new Set([...PRIORITY_SHIP_VIA, '']);
 const DELIVERY_AUTOMATION_LIST_ID = process.env.WORK_ORDERS_DELIVERY_AUTOMATION_LIST_ID || '901114138163';
-const DELIVERY_AUTOMATION_SHIP_VIA = new Set(['DELIVER', 'HUB', 'CDC', 'RCD', 'RTV', 'PUDO']);
+const DELIVERY_AUTOMATION_SHIP_VIA = new Set(['DELIVER', 'HUB', 'CDC', 'RCD', 'RTV', 'PUDO', 'PRP']);
 const DELIVERY_AUTOMATION_MANAGED_STATUSES = new Set([
   'TO DO',
   'MONDAY',
@@ -88,8 +88,10 @@ const WORK_ORDERS_TASK_FIELD_NAMES = {
   assignee: 'Assignee'
 };
 const LOCATION_ASSIGNEE_MAP = {
+  SS: '1st Floor',
   '1': '1st Floor',
   '2': '2nd/3rd Floor',
+  '3': '2nd/3rd Floor',
   C: 'C Building',
   T1: 'T1',
   T2: 'T2'
@@ -805,7 +807,7 @@ function isCompleteStatus(status = '', completedStatusNames = new Set()) {
 function resolveLocationAssigneeLabel(location = '') {
   const value = normalizeUpper(location);
   if (!value) return '';
-  const keys = ['T1', 'T2', 'C', '1', '2'];
+  const keys = ['T1', 'T2', 'SS', 'C', '1', '2', '3'];
   for (const key of keys) {
     if (value.startsWith(key)) {
       return LOCATION_ASSIGNEE_MAP[key] || '';
@@ -2973,6 +2975,8 @@ module.exports = {
   WORK_ORDERS_HEADERS,
   DEFAULT_WORK_ORDERS_SHEET_NAME,
   buildRecordKey,
+  buildPriorityAlert,
+  resolveLocationAssigneeLabel,
   readWorkOrdersRowsFromSheet,
   runClickUpSyncFromSheet,
   syncRowsToDeliveryAutomation,

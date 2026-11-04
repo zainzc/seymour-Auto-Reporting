@@ -1,16 +1,33 @@
+const { resolveVehicleDecision } = require('./titleOptimizationVehicleDecisionService');
+
 function text(value) {
   return value == null ? '' : String(value).replace(/\s+/g, ' ').trim();
 }
 
-function validateMechanicalTitle({ sourceResolution = {}, ruleResolution = {}, candidateTitle = '' } = {}) {
+function completedDisposition(aiResult = {}) {
+  const disposition = text(aiResult.finalDisposition).toUpperCase();
+  if (disposition) return disposition === 'COMPLETED';
+  return text(aiResult.titleReviewStatus).toLowerCase() === 'completed';
+}
+
+function validateMechanicalTitle({ sourceResolution = {}, ruleResolution = {}, promptArtifact = {},
+  candidateTitle = '', vehicleDecision = null } = {}) {
   const violations = [];
   let title = text(candidateTitle);
+  const vehicleVerification = vehicleDecision
+    ? resolveVehicleDecision(vehicleDecision, promptArtifact, title)
+    : null;
   const sku = text(sourceResolution?.resolved?.fields?.sku?.resolvedValue ||
     sourceResolution?.normalized?.fields?.sku?.value || ruleResolution?.listingContext?.sku);
   const prefix = text(ruleResolution?.listingContext?.ipnPrefix || ruleResolution?.prefixRule?.normalizedPrefix);
 
   if (!title) {
     violations.push({ checkId: 'blank-title', status: 'BLOCK', message: 'AI returned no title.' });
+  }
+  if (vehicleDecision && !vehicleVerification?.verified) {
+    violations.push({ checkId: 'vehicle-evidence', status: 'RETAIN_EXISTING_REQUIRED',
+      message: `Vehicle decision failed ${vehicleVerification?.failureCode || 'VERIFICATION'}: ` +
+        `${vehicleVerification?.failureMessage || 'The selected vehicle tuple is unsupported.'}` });
   }
   if (!sku) {
     violations.push({ checkId: 'sku-missing-source', status: 'BLOCK',
@@ -30,7 +47,7 @@ function validateMechanicalTitle({ sourceResolution = {}, ruleResolution = {}, c
     validatedTitle: title,
     violations,
     warnings: [],
-    vehicleVerification: null
+    vehicleVerification
   };
 }
 
@@ -42,7 +59,7 @@ function decideAiTitle({ validationResult = {}, aiResult = {}, promptArtifact = 
   const failures = (validationResult.violations || []).map(item => ({
     checkId: `phase-e:${item.checkId}`, status: 'FAIL', message: item.message
   }));
-  const aiCompleted = text(aiResult.titleReviewStatus).toLowerCase() === 'completed';
+  const aiCompleted = completedDisposition(aiResult);
   const accepted = aiCompleted && failures.length === 0 && text(validationResult.validatedTitle);
   const aiNotes = text(aiResult.titleReviewNotes || aiResult.titleReviewReason);
   const mechanicalFailure = failures.some(item => ['phase-e:blank-title', 'phase-e:sku-missing-source'].includes(item.checkId));

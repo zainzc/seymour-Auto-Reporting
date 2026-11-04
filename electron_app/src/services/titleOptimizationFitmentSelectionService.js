@@ -112,6 +112,21 @@ function advertisedApplicationContext(hint) {
   } : null;
 }
 
+function advertisedYearScope(existingTitle, advertisedHint) {
+  if (advertisedHint?.yearRange) return {
+    yearRange: advertisedHint.yearRange,
+    source: 'existingTitle Fits application',
+    role: 'advertised-title-scope'
+  };
+  const match = text(existingTitle).match(/(?<!\d)\b((?:19|20)\d{2})(?:\s*-\s*((?:19|20)\d{2}))?\b(?!\d)/);
+  if (!match) return null;
+  return {
+    yearRange: match[2] ? `${match[1]}-${match[2]}` : match[1],
+    source: 'existingTitle',
+    role: 'advertised-title-scope'
+  };
+}
+
 function validCalendarDate(month, day, year) {
   const fullYear = year < 100 ? (year >= 70 ? 1900 + year : 2000 + year) : year;
   const date = new Date(Date.UTC(fullYear, month - 1, day));
@@ -124,6 +139,10 @@ function detectMaterialFitmentIssues(partFitment) {
     const evidence = text(rawClause).replace(/^Fits\s+/i, '');
     for (const match of evidence.matchAll(/\b(\d{1,2})\/(\d{1,2})\/(\d{2}|\d{4})\b/g)) {
       const value = match[0];
+      const context = evidence.slice(Math.max(0, match.index - 24), match.index + value.length + 24);
+      const hasDateContext = /\b(?:build|built|production|prod|date|from|after|before|thru|through)\b/i.test(context);
+      const looksLikeCalendarDate = Number(match[1]) <= 12 && Number(match[2]) <= 31;
+      if (!hasDateContext && !looksLikeCalendarDate) continue;
       if (validCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))) continue;
       issues.push({
         code: 'INVALID_FITMENT_DATE',
@@ -156,6 +175,7 @@ function selectTitleFitmentCandidates(listingResolution = {}) {
     listingResolution?.resolved?.fields?.title?.resolvedValue
   );
   const advertisedHint = advertisedApplicationHint(existingTitle);
+  const existingAdvertisedYearScope = advertisedYearScope(existingTitle, advertisedHint);
   const sourceIssues = detectMaterialFitmentIssues(partFitment);
   const parsed = parseApplicationClauses(partFitment);
   if (!parsed.length) return {
@@ -167,6 +187,7 @@ function selectTitleFitmentCandidates(listingResolution = {}) {
     distinctApplications: [],
     eligibleCandidates: [],
     advertisedApplicationHint: advertisedApplicationContext(advertisedHint),
+    advertisedYearScope: existingAdvertisedYearScope,
     selectionBasis: advertisedHint ? 'EXISTING_TITLE_FITS_APPLICATION_UNMATCHED' : 'NO_PART_FITMENT',
     sourceIssues
   };
@@ -234,9 +255,10 @@ function selectTitleFitmentCandidates(listingResolution = {}) {
       raw: existingTitle, yearRange: null, modelText: titleModel,
       source: 'existingTitle', role: 'advertised-model'
     } : null),
+    advertisedYearScope: existingAdvertisedYearScope,
     selectionBasis,
     sourceIssues
   };
 }
 
-module.exports = { advertisedApplicationHint, detectMaterialFitmentIssues, parseApplicationClauses, selectTitleFitmentCandidates };
+module.exports = { advertisedApplicationHint, advertisedYearScope, detectMaterialFitmentIssues, parseApplicationClauses, selectTitleFitmentCandidates };

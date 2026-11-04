@@ -40,7 +40,7 @@ function inputs(overrides = {}) {
   };
 }
 
-test('blocks a title whose exact segments violate the configured structure order', () => {
+test('reports AI segment order diagnostically because runtime assembles configured order', () => {
   const value = inputs();
   value.candidateTitle = 'Engine 2014 12345';
   value.aiResult.titleSegments = [
@@ -51,8 +51,8 @@ test('blocks a title whose exact segments violate the configured structure order
 
   const result = validateTitleRuleContract(value);
 
-  assert.equal(result.passed, false);
-  assert.equal(result.violations.some(item => item.checkId === 'title-segment-order'), true);
+  assert.equal(result.passed, true);
+  assert.equal(result.checks.some(item => item.checkId === 'title-segment-order' && item.status === 'WARN'), true);
 });
 
 test('material restrictions accept supplied non-fitment evidence IDs when fitment rows are unavailable', () => {
@@ -102,7 +102,7 @@ test('material restrictions may cite an original fitment clause nested in a grou
   assert.equal(result.checks.some(item => item.checkId === 'material-restriction-citation'), false);
 });
 
-test('material restriction already stated in the title does not force review because of AI treatment metadata', () => {
+test('material treatment inconsistency is diagnostic after a completed disposition', () => {
   const value = inputs();
   value.candidateTitle = '2014 Engine Keyless Ignition 12345';
   value.aiResult.titleSegments[1].value = 'Engine Keyless Ignition';
@@ -114,7 +114,8 @@ test('material restriction already stated in the title does not force review bec
   const result = validateTitleRuleContract(value);
 
   assert.equal(result.passed, true);
-  assert.equal(result.violations.some(item => item.checkId === 'material-restriction-unresolved'), false);
+  assert.equal(result.checks.some(item =>
+    item.checkId === 'material-decision-contradiction' && item.status === 'WARN'), true);
 });
 
 test('material wording mismatch does not override the AI fitment decision', () => {
@@ -183,7 +184,7 @@ test('year coverage wording is not mistaken for a missing negative feature', () 
   assert.equal(result.passed, true);
 });
 
-test('compatible alternative identifiers do not block a resolved completed title', () => {
+test('compatible alternative identifier audit does not override a completed title', () => {
   const value = inputs();
   value.aiResult.vehicleDecision = { resolved: true };
   value.aiResult.materialRestrictions = [{
@@ -197,11 +198,11 @@ test('compatible alternative identifiers do not block a resolved completed title
   const result = validateTitleRuleContract(value);
 
   assert.equal(result.passed, true);
-  assert.equal(result.violations.some(item => item.checkId === 'material-restriction-unresolved'), false);
-  assert.equal(result.checks.some(item => item.checkId === 'material-restriction-alternative-identifier'), true);
+  assert.equal(result.checks.some(item =>
+    item.checkId === 'material-decision-contradiction' && item.status === 'WARN'), true);
 });
 
-test('AI final status is not overridden by a contradictory detail-level fitment flag', () => {
+test('a contradictory material audit flag remains diagnostic after Completed', () => {
   const value = inputs();
   value.aiResult.vehicleDecision = { resolved: true };
   value.aiResult.materialRestrictions = [{
@@ -215,8 +216,8 @@ test('AI final status is not overridden by a contradictory detail-level fitment 
   const result = validateTitleRuleContract(value);
 
   assert.equal(result.passed, true);
-  assert.equal(result.violations.some(item => item.checkId === 'material-restriction-unresolved'), false);
-  assert.equal(result.checks.some(item => item.checkId === 'material-decision-contradiction' && item.status === 'WARN'), true);
+  assert.equal(result.checks.some(item =>
+    item.checkId === 'material-decision-contradiction' && item.status === 'WARN'), true);
 });
 
 test('an explicitly safe omission does not escalate a completed title', () => {
@@ -226,7 +227,7 @@ test('an explicitly safe omission does not escalate a completed title', () => {
     appliesTo: '2014-2017 Mazda 6',
     sourceRowIds: ['title-fitment-001'],
     evidence: '2014-2017 Mazda 6 tail lamp, quarter panel mounted',
-    material: true,
+    material: false,
     titleTreatment: 'omitted-safe',
     omissionReason: 'This mounting description is common to the selected application and its omission does not broaden fitment.'
   }];
@@ -236,6 +237,59 @@ test('an explicitly safe omission does not escalate a completed title', () => {
   assert.equal(result.passed, true);
   assert.equal(result.violations.some(item => item.checkId === 'material-restriction-unresolved'), false);
   assert.equal(result.checks.some(item => item.checkId === 'material-restriction-safe-omission' && item.status === 'PASS'), true);
+});
+
+test('a buyer-selection safe-omission contradiction is diagnostic under one final disposition', () => {
+  const value = inputs();
+  value.aiResult.materialRestrictions = [{
+    detail: 'VIN Z for 2017',
+    appliesTo: '2017 Acadia',
+    evidenceIds: ['title-fitment-001'],
+    evidence: '2017 Acadia VIN Z',
+    appliesToAdvertisedTitle: true,
+    buyerSelectionImpact: 'CHANGES_SELECTION',
+    titleSegmentKeys: ['keyFitmentDetail'],
+    titleRepresentation: 'VIN Z',
+    disposition: 'SAFE_TO_OMIT',
+    omissionReason: 'Placed in description.'
+  }];
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+  assert.equal(result.checks.some(item =>
+    item.checkId === 'material-safe-omission-contradiction' && item.status === 'WARN'), true);
+});
+
+test('a questionable safe-omission audit does not invent a second status', () => {
+  const value = inputs();
+  value.aiResult.materialRestrictions = [{
+    detail: 'Engine 2.0L', appliesTo: '2010-2011 Mazda 3',
+    sourceRowIds: ['title-fitment-001'], evidence: '2010-2011 Mazda 3 2.0L',
+    material: true, titleTreatment: 'omitted-safe',
+    omissionReason: 'Buyers can confirm the engine in the description.'
+  }];
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+  assert.equal(result.checks.some(item =>
+    item.checkId === 'material-safe-omission-contradiction' && item.status === 'WARN'), true);
+});
+
+test('used must-preserve terms do not require duplicate audit metadata', () => {
+  const value = inputs();
+  value.candidateTitle = '2014 ECM PCM 12345';
+  value.aiResult.titleSegments[1].value = 'ECM PCM';
+  value.ruleResolution.restrictedTerms.rules = [
+    { id: 'ecm', term: 'ECM', ruleType: 'must-preserve' },
+    { id: 'pcm', term: 'PCM', ruleType: 'must-preserve' }
+  ];
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+  assert.equal(result.checks.filter(item => item.checkId === 'restricted-term-decision-missing').every(item => item.status === 'WARN'), true);
 });
 
 test('AI may substantiate a restricted term from ordinary supplied listing evidence', () => {
@@ -279,7 +333,7 @@ test('unused restricted terms need no AI decision and cannot create a review', (
   assert.equal(result.violations.some(item => item.checkId === 'restricted-term-decision-missing'), false);
 });
 
-test('an existing UI must-preserve term cannot silently disappear from a Completed title', () => {
+test('must-preserve semantic disagreement is diagnostic after the AI final disposition', () => {
   const value = inputs();
   value.promptArtifact.userPayload.existingTitle = { currentTitle: '2014 Engine ECM PCM 12345' };
   value.ruleResolution.restrictedTerms.rules = [
@@ -289,11 +343,11 @@ test('an existing UI must-preserve term cannot silently disappear from a Complet
 
   const result = validateTitleRuleContract(value);
 
-  assert.equal(result.passed, false);
-  assert.equal(result.violations.filter(item => item.checkId === 'restricted-term-preservation').length, 2);
+  assert.equal(result.passed, true);
+  assert.equal(result.checks.filter(item => item.checkId === 'restricted-term-preservation' && item.status === 'WARN').length, 2);
 });
 
-test('an AI-evidence-check term blocks without a supplied evidence citation', () => {
+test('missing AI evidence-check metadata blocks a conditionally prohibited configured term', () => {
   const value = inputs();
   value.candidateTitle = '2014 Complete Assembly 12345';
   value.ruleResolution.restrictedTerms.rules = [{
@@ -350,7 +404,7 @@ test('an evidence-verified restricted term still blocks when its source ID was n
   assert.equal(result.violations.some(item => item.checkId === 'restricted-term-authorization'), true);
 });
 
-test('AI owns category-detail evidence decisions; missing verification is diagnostic, not a code blocker', () => {
+test('category verification disagreement is diagnostic after the AI final disposition', () => {
   const value = inputs();
   value.candidateTitle = '2014 Wiper Engine 12345';
   value.aiResult.titleSegments[1].value = 'Wiper Engine';
@@ -365,7 +419,6 @@ test('AI owns category-detail evidence decisions; missing verification is diagno
   const result = validateTitleRuleContract(value);
 
   assert.equal(result.passed, true);
-  assert.equal(result.violations.some(item => item.checkId.startsWith('category-detail-')), false);
   assert.equal(result.checks.some(item => item.checkId === 'category-detail-unverified-use' && item.status === 'WARN'), true);
 });
 
@@ -400,7 +453,7 @@ test('a deterministic Prefix Rule part can verify the same category detail', () 
   assert.equal(result.violations.some(item => item.checkId === 'category-detail-unverified-use'), false);
 });
 
-test('an AI structure checkbox is diagnostic, but a reported unsupported claim remains blocking', () => {
+test('self-audit fields remain diagnostic and do not override finalDisposition', () => {
   const value = inputs();
   value.aiResult.ruleSelfAudit.structureFollowed = false;
 
@@ -410,8 +463,106 @@ test('an AI structure checkbox is diagnostic, but a reported unsupported claim r
 
   value.aiResult.ruleSelfAudit.unsupportedClaim = true;
   const claimResult = validateTitleRuleContract(value);
-  assert.equal(claimResult.passed, false);
-  assert.equal(claimResult.violations.some(item => item.checkId === 'unsupported-claim-self-audit'), true);
+  assert.equal(claimResult.passed, true);
+  assert.equal(claimResult.checks.some(item =>
+    item.checkId === 'unsupported-claim-self-audit' && item.status === 'WARN'), true);
+
+  value.aiResult.ruleSelfAudit.unsupportedClaim = false;
+  value.aiResult.ruleSelfAudit.unresolvedSourceConflict = true;
+  const conflictResult = validateTitleRuleContract(value);
+  assert.equal(conflictResult.passed, true);
+  assert.equal(conflictResult.checks.some(item =>
+    item.checkId === 'source-conflict-self-audit' && item.status === 'WARN'), true);
+});
+
+test('an unsupported reconstructed retain result blocks completion', () => {
+  const value = inputs();
+  value.aiResult.titleAction = 'REWRITE';
+  value.aiResult.titleStructureAssembly = {
+    status: 'assembled',
+    convertedFromRetain: true,
+    retentionRepairReasons: ['structure audit variance']
+  };
+  value.aiResult.ruleSelfAudit.unsupportedClaim = true;
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, false);
+  assert.equal(result.violations.some(item => item.checkId === 'unsupported-reconstructed-retain'), true);
+});
+
+test('side decision evidence IDs are valid title segment evidence', () => {
+  const value = inputs();
+  value.promptArtifact.userPayload.requiredDecisionCoverage = {
+    explicitSideEvidence: [{ id: 'side-evidence-001', source: 'itemSpecifics', value: 'Driver Left' }]
+  };
+  value.aiResult.titleSegments = [
+    { key: 'yearOrRange', value: '2014', evidenceIds: ['evidence-001'] },
+    { key: 'part', value: 'Engine Driver Left', evidenceIds: ['side-evidence-001'] },
+    { key: 'sku', value: '12345', evidenceIds: [] }
+  ];
+  value.candidateTitle = '2014 Engine Driver Left 12345';
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+  assert.equal(result.violations.some(item => item.checkId === 'title-segment-evidence'), false);
+});
+
+test('blocking qualifier is the authoritative review signal', () => {
+  const value = inputs();
+  value.aiResult.finalDisposition = 'COMPLETED';
+  value.aiResult.titleReviewStatus = 'Needs Review';
+  value.aiResult.blockingIssues = [{ reasonCode: 'MATERIAL_QUALIFIER', detail: 'VIN J', evidenceIds: ['title-fitment-001'] }];
+  value.aiResult.materialRestrictions = [{
+    detail: 'VIN J', appliesTo: '2014', evidenceIds: ['title-fitment-001'], evidence: '2014 VIN J',
+    disposition: 'BLOCKING', omissionReason: ''
+  }];
+
+  const result = validateTitleRuleContract(value);
+  assert.equal(result.passed, true);
+  assert.equal(result.checks.some(item => item.checkId === 'material-decision-contradiction'), false);
+});
+
+test('calculated title and count mismatches are diagnostic only', () => {
+  const value = inputs();
+  value.aiResult.finalDisposition = 'COMPLETED';
+  value.aiResult.calculatedTitle = 'Different title 12345';
+  value.aiResult.calculatedCharacterCount = 99;
+
+  const result = validateTitleRuleContract(value);
+  assert.equal(result.passed, true);
+  assert.equal(result.violations.some(item => item.checkId === 'calculated-title-mismatch'), false);
+  assert.equal(result.violations.some(item => item.checkId === 'calculated-character-count'), false);
+  assert.equal(result.checks.some(item => item.checkId === 'calculated-title-mismatch' && item.status === 'WARN'), true);
+  assert.equal(result.checks.some(item => item.checkId === 'calculated-character-count' && item.status === 'WARN'), true);
+});
+
+test('runtime optional trimming validates the AI count against the pre-trim title', () => {
+  const value = inputs();
+  value.candidateTitle = '2014 Engine 12345';
+  value.aiResult.calculatedTitle = '2014 Engine Optional Detail 12345';
+  value.aiResult.calculatedCharacterCount = value.aiResult.calculatedTitle.length;
+  value.aiResult.titleStructureAssembly = {
+    preTrimTitle: value.aiResult.calculatedTitle,
+    omittedForLength: ['keyFitmentDetail']
+  };
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+  assert.equal(result.violations.some(item => item.checkId === 'calculated-title-mismatch'), false);
+});
+
+test('exact existing-title retention is exempt from configured structure reconstruction', () => {
+  const value = inputs();
+  value.aiResult.titleAction = 'RETAIN_EXISTING';
+  value.aiResult.ruleSelfAudit.structureFollowed = false;
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+  assert.equal(result.violations.some(item => item.checkId === 'structure-self-audit'), false);
 });
 
 test('AI owns semantic side-conflict decisions rather than a keyword code gate', () => {

@@ -250,19 +250,30 @@ function buildRunDayCatalog(runLogs = [], timezone = 'America/New_York', maxDays
       const ordered = [...records].sort((a, b) => runTimestampMs(a) - runTimestampMs(b));
       const mainRecords = ordered.filter(record => !isRetryRun(record));
       const retryRecords = ordered.filter(isRetryRun);
+      const reservedRetryNumbers = new Set();
+      const explicitRetryNumbers = new Map();
+      retryRecords.forEach(record => {
+        const attempt = retryNumber(record);
+        if (attempt && !reservedRetryNumbers.has(attempt)) {
+          reservedRetryNumbers.add(attempt);
+          explicitRetryNumbers.set(record, attempt);
+        }
+      });
       const usedRetryNumbers = new Set();
       let nextRetryNumber = 1;
       const retries = retryRecords.map(record => {
-        let attempt = retryNumber(record);
-        if (!attempt || usedRetryNumbers.has(attempt)) {
-          while (usedRetryNumbers.has(nextRetryNumber)) nextRetryNumber += 1;
+        let attempt = explicitRetryNumbers.get(record);
+        if (!attempt) {
+          while (reservedRetryNumbers.has(nextRetryNumber) || usedRetryNumbers.has(nextRetryNumber)) nextRetryNumber += 1;
           attempt = nextRetryNumber;
         }
         usedRetryNumbers.add(attempt);
         return summarizeSelectableRun(record, `Retry ${attempt}`, attempt);
-      }).sort((a, b) => a.retryAttempt - b.retryAttempt || Date.parse(a.startedAt || '') - Date.parse(b.startedAt || ''));
-      const main = mainRecords.length ? summarizeSelectableRun(mainRecords.at(-1), 'Main Run', 0) : null;
-      return { date, runs: [...(main ? [main] : []), ...retries] };
+      });
+      const mains = mainRecords.map((record, index) =>
+        summarizeSelectableRun(record, `Main Run ${index + 1}`, 0)
+      );
+      return { date, runs: [...mains, ...retries] };
     });
 }
 
@@ -277,7 +288,9 @@ function selectOverviewRun(catalog = [], selectedRunRecordId = '') {
     return legacyMatches.length === 1 ? legacyMatches[0] : null;
   }
   const latestRuns = days[0]?.runs || [];
-  const main = latestRuns.find(run => !run.isRetry);
+  const main = [...latestRuns]
+    .filter(run => !run.isRetry)
+    .sort((a, b) => Date.parse(b.startedAt || '') - Date.parse(a.startedAt || ''))[0];
   if (main) return main;
   return [...latestRuns].sort((a, b) => Date.parse(b.startedAt || '') - Date.parse(a.startedAt || ''))[0] || null;
 }

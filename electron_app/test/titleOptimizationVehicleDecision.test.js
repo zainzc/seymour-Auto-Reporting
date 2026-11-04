@@ -89,6 +89,170 @@ test('eligible fitment row IDs supply canonical evidence without requiring AI to
     '2010-2012 Ford Fusion 2.5L Starter Motor 123').verified, false);
 });
 
+test('vehicle decision uses evidenceIds while source remains a descriptive label', () => {
+  const candidates = [
+    { id: 'title-fitment-001', evidence: '2009-2013 Toyota Matrix front left exterior door handle' },
+    { id: 'title-fitment-002', evidence: '2014 Toyota Matrix Canada market front left exterior door handle' }
+  ];
+  const artifact = { userPayload: { resolvedListing: { titleFitmentCandidates: {
+    candidates, eligibleCandidates: candidates,
+    advertisedYearScope: { yearRange: '2009-2014', source: 'existingTitle Fits application' }
+  } } } };
+  const selected = {
+    resolved: true,
+    make: 'Toyota',
+    model: 'Matrix',
+    yearRange: '2009-2014',
+    evidenceIds: candidates.map(item => item.id),
+    source: 'partFitment + existingTitle Fits scope',
+    evidence: candidates.map(item => item.evidence).join('; '),
+    reason: 'Selected rows continuously support the advertised scope.'
+  };
+
+  const result = resolveVehicleDecision(selected, artifact,
+    '2009-2014 Toyota Matrix Door Handle Driver Front Canada Market 1608667');
+  assert.equal(result.verified, true);
+  assert.equal(result.decision.source, 'partFitment + existingTitle Fits scope');
+});
+
+test('vehicle evidence IDs may cite supplied support while coverage remains bound to eligible rows', () => {
+  const candidates = [
+    { id: 'title-fitment-001', evidence: '2009-2013 Toyota Matrix front left exterior door handle' },
+    { id: 'title-fitment-002', evidence: '2014 Toyota Matrix Canada market front left exterior door handle' }
+  ];
+  const artifact = { userPayload: { resolvedListing: {
+    titleFitmentCandidates: {
+      candidates,
+      eligibleCandidates: candidates,
+      advertisedYearScope: { yearRange: '2009-2014', source: 'existingTitle Fits application' }
+    },
+    categoryPriorityEvidenceSources: [
+      { id: 'evidence-001', source: 'Source:currentEbay',
+        evidence: 'Driver Door Handle Exterior Fits 09-14 MATRIX 1608667' },
+      { id: 'evidence-013', source: 'Part Fitment', evidence: candidates.map(item => item.evidence).join('; ') }
+    ]
+  } } };
+  const selected = {
+    resolved: true,
+    make: 'Toyota',
+    model: 'Matrix',
+    yearRange: '2009-2014',
+    evidenceIds: ['evidence-001', 'evidence-013'],
+    source: 'partFitment + existingTitle Fits',
+    evidence: `${candidates.map(item => item.evidence).join('; ')}; Driver Door Handle Exterior Fits 09-14 MATRIX 1608667`,
+    reason: 'Supplied fitment evidence maps to both eligible rows.'
+  };
+
+  assert.equal(resolveVehicleDecision(selected, artifact,
+    '2009-2014 Toyota Matrix Door Handle Driver Front 1608667').verified, true);
+});
+
+test('nested source-row evidence IDs identify their eligible grouped application', () => {
+  const candidates = [
+    { id: 'title-fitment-001', evidence: '2002-2003 Toyota Camry engine fuse box',
+      sourceRows: [{ id: 'title-fitment-001', evidence: '2002-2003 Toyota Camry engine fuse box' }] },
+    { id: 'title-fitment-002',
+      evidence: '2004 Toyota Camry Japan-built engine fuse box; 2004 Toyota Camry North America-built engine fuse box',
+      sourceRows: [
+        { id: 'title-fitment-002', evidence: '2004 Toyota Camry Japan-built engine fuse box' },
+        { id: 'title-fitment-003', evidence: '2004 Toyota Camry North America-built engine fuse box' }
+      ] }
+  ];
+  const artifact = { userPayload: { resolvedListing: { titleFitmentCandidates: {
+    candidates, eligibleCandidates: candidates,
+    advertisedYearScope: { yearRange: '2002-2004', source: 'existingTitle Fits application' }
+  } } } };
+  const selected = {
+    resolved: true, make: 'Toyota', model: 'Camry', yearRange: '2002-2004',
+    evidenceIds: ['title-fitment-001', 'title-fitment-002', 'title-fitment-003'],
+    source: 'titleFitmentCandidates', evidence: candidates.map(item => item.evidence).join('; '),
+    reason: 'All cited source rows belong to eligible grouped applications.'
+  };
+
+  assert.equal(resolveVehicleDecision(selected, artifact,
+    '2002-2004 Toyota Camry Engine Fuse Box 1604169').verified, true);
+});
+
+test('one grouped eligible application may advertise multiple supported models', () => {
+  const candidate = {
+    id: 'title-fitment-001', startYear: 1992, endYear: 2002,
+    evidence: '1992-2002 Ford E150 Van mirror; 1992-2002 Ford E250 Van mirror; 1992-2002 Ford E350 Van mirror',
+    sourceRows: [
+      { id: 'title-fitment-001', evidence: '1992-2002 Ford E150 Van mirror' },
+      { id: 'title-fitment-002', evidence: '1992-2002 Ford E250 Van mirror' },
+      { id: 'title-fitment-003', evidence: '1992-2002 Ford E350 Van mirror' }
+    ]
+  };
+  const artifact = { userPayload: { resolvedListing: { titleFitmentCandidates: {
+    candidates: [candidate], eligibleCandidates: [candidate],
+    advertisedYearScope: { yearRange: '1992-2002', source: 'existingTitle Fits application' }
+  } } } };
+  const selected = {
+    resolved: true, make: 'Ford', model: 'E150 E250 E350 Van', yearRange: '1992-2002',
+    evidenceIds: ['title-fitment-001', 'title-fitment-002', 'title-fitment-003'],
+    source: 'titleFitmentCandidates', evidence: candidate.evidence,
+    reason: 'All models belong to the same eligible grouped application.'
+  };
+
+  assert.equal(resolveVehicleDecision(selected, artifact,
+    '1992-2002 Ford E150 E250 E350 Van Side View Mirror Driver 1611713').verified, true);
+});
+
+test('a trusted supplied make may complete an eligible fitment row that omits the make', () => {
+  const candidate = { id: 'title-fitment-001', startYear: 2020, endYear: 2023,
+    evidence: '2020-2023 Encore GX speedometer cluster' };
+  const artifact = { userPayload: { resolvedListing: {
+    titleFitmentCandidates: { candidates: [candidate], eligibleCandidates: [candidate] },
+    categoryPriorityEvidenceSources: [
+      { id: 'evidence-make', source: 'Item Specifics:Brand', evidence: 'Buick' }
+    ]
+  } } };
+  const selected = {
+    resolved: true, make: 'Buick', model: 'Encore GX', yearRange: '2020-2023',
+    evidenceIds: ['title-fitment-001', 'evidence-make'], source: 'fitment + item specifics',
+    evidence: '2020-2023 Encore GX speedometer cluster; Buick', reason: 'Combined trusted identity.'
+  };
+
+  assert.equal(resolveVehicleDecision(selected, artifact,
+    '2020-2023 Buick Encore GX Speedometer #1613959').verified, true);
+});
+
+test('fallback vehicle identity may combine separately cited trusted year make and model evidence', () => {
+  const artifact = { userPayload: {
+    canonicalListingContext: { vehicle: { allowedYearScopes: ['2024'], preferredYearScope: '2024' } },
+    resolvedListing: { categoryPriorityEvidenceSources: [
+      { id: 'evidence-year', source: 'Current Title', evidence: '2024 Automatic Transmission' },
+      { id: 'evidence-make', source: 'Item Specifics:Brand', evidence: 'GMC Truck' },
+      { id: 'evidence-model', source: 'Current eBay:Model', evidence: 'Terrain' }
+    ] }
+  } };
+  const selected = {
+    resolved: true, make: 'GMC Truck', model: 'Terrain', yearRange: '2024',
+    evidenceIds: ['evidence-year', 'evidence-make', 'evidence-model'], source: 'trusted fields',
+    evidence: '2024; GMC Truck; Terrain', reason: 'Trusted fields establish one atomic tuple.'
+  };
+
+  assert.equal(resolveVehicleDecision(selected, artifact,
+    '2024 GMC Truck Terrain Automatic Transmission 1611578').verified, true);
+});
+
+test('vehicle decision preserves a supported existing advertised year scope', () => {
+  const row = { id: 'title-fitment-001', evidence: '2014-2017 Mazda 6 tail light' };
+  const artifact = { userPayload: { resolvedListing: { titleFitmentCandidates: {
+    candidates: [row], eligibleCandidates: [row],
+    advertisedYearScope: { yearRange: '2015', source: 'existingTitle', role: 'advertised-title-scope' }
+  } } } };
+  const selected = { resolved: true, make: 'Mazda', model: '6', yearRange: '2015',
+    source: row.id, evidence: row.evidence, reason: 'Preserves supported advertised scope.' };
+
+  assert.equal(resolveVehicleDecision(selected, artifact,
+    '2015 Mazda 6 Tail Light 1588507').verified, true);
+  const widened = resolveVehicleDecision({ ...selected, yearRange: '2014-2017' }, artifact,
+    '2014-2017 Mazda 6 Tail Light 1588507');
+  assert.equal(widened.verified, false);
+  assert.equal(widened.failureCode, 'ADVERTISED_YEAR_SCOPE_MISMATCH');
+});
+
 test('vehicle decision accepts plus-separated cited candidate IDs', () => {
   const candidates = [
     { id: 'title-fitment-001', evidence: '2008-2013 Nissan Rogue Starter Motor' },
@@ -143,6 +307,28 @@ test('rejects a paraphrased vehicle citation instead of silently widening its au
   };
 
   assert.equal(resolveVehicleDecision(selected, artifact, '2017-2020 BMW 430i Speedometer Base MPH 1586101').verified, false);
+});
+
+test('valid supplied evidence IDs make canonical evidence authoritative over AI citation prose', () => {
+  const fullEvidence = 'Fits 2017-2020 BMW 430i speedometer cluster, Base trim, MPH';
+  const artifact = { userPayload: { resolvedListing: { categoryPriorityEvidenceSources: [{
+    id: 'evidence-020', source: 'Part Fitment', evidence: fullEvidence
+  }] } } };
+  const selected = {
+    resolved: true,
+    evidenceIds: ['evidence-020'],
+    make: 'BMW',
+    model: '430i',
+    yearRange: '2017-2020',
+    source: 'Part Fitment',
+    evidence: 'AI paraphrase that is not used as authority',
+    reason: 'The supplied evidence ID supports the selected application.'
+  };
+
+  const result = resolveVehicleDecision(selected, artifact,
+    '2017-2020 BMW 430i Speedometer Cluster 1234567');
+  assert.equal(result.verified, true);
+  assert.equal(result.decision.evidence, fullEvidence);
 });
 
 test('vehicle decision must select one eligible title fitment candidate without merging candidates', () => {

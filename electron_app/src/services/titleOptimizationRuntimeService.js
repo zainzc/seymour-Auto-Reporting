@@ -25,10 +25,16 @@ function normalizeText(value) {
   return String(value).replace(/\s+/g, ' ').trim();
 }
 
+function assertRuntimeTitleAvailable(aiResult = {}, stage = 'Runtime') {
+  if (!normalizeText(aiResult.generatedTitle) && aiResult?.titleStructureAssembly?.status !== 'invalid') {
+    throw new Error(`${stage} AI response is missing titleSegments needed to assemble the configured title.`);
+  }
+}
+
 const FOCUSED_RULE_REPAIR_INSTRUCTIONS = Object.freeze([
   'Apply supplied source priority and all UI System, Prefix, Terminology, Synonym, Restricted Term, Category, and Title Structure rules. Do not invent facts or override an authoritative Prefix Rule with a Category detail.',
   'Choose only the advertised application supported by supplied evidence. For each selected fitment row, decide whether each restriction applies to the advertised years and variant; do not import restrictions from unrelated applications, broaden a restricted year, or bridge a year gap. Use an existing-title year fallback only when Part Fitment is unavailable.',
-  'If a qualifier genuinely limits the selected application, state it or a truthful concise equivalent in generatedTitle; description or review notes do not satisfy it. Do not label a safe omission needs-review: when omission does not broaden fitment or mislead part selection, use titleTreatment omitted-safe and provide a concise omissionReason. Keep titleReviewStatus consistent: Completed cannot leave an unresolved needs-review restriction.',
+  'If a qualifier genuinely limits the selected application, include it or a truthful concise equivalent in the appropriate titleSegments; description or review notes do not satisfy it. Do not label a safe omission needs-review: when omission does not broaden fitment or mislead part selection, use titleTreatment omitted-safe and provide a concise omissionReason. Keep titleReviewStatus consistent: Completed cannot leave an unresolved needs-review restriction.',
   'Keep the specific product identity, verified side, material fitment, and useful existing-title details. Fit within 80 characters including the required final SKU by removing genuinely redundant wording and optional enrichment or MPN before important details. Follow the selected Title Structure; do not silently change an explicit side or degrade the existing title.',
   'Verify a Category Rule detail only from supplied evidence or an applicable configured equivalent; cite its exact evidence ID and verbatim excerpt. Otherwise omit that optional detail. Never introduce a prohibited Restricted Term. For AI Evidence Check terms, decide from the supplied listing evidence and cite the supporting source; no separate manual approval is required. Retain configured must-preserve terms.',
   'Return the complete JSON contract, including descriptions, materialRestrictions, categoryPriorityDetails, titleSegments, and an honest ruleSelfAudit. A Completed decision must agree with every returned structured decision.'
@@ -69,6 +75,13 @@ function sanitizeError(error) {
     .slice(0, 300);
 }
 
+function isRetryableAiTransportFailure(error) {
+  const message = normalizeText(error?.message || error);
+  const status = Number(error?.response?.status || error?.status || 0);
+  return /timeout|timed out|econnreset|econnrefused|socket hang up|network error|temporar/i.test(message) ||
+    status === 408 || status === 429 || status >= 500;
+}
+
 function baseResult(listing = {}) {
   return {
     contractVersion: 1,
@@ -84,6 +97,7 @@ function baseResult(listing = {}) {
     sourceResolution: null,
     ruleResolution: null,
     promptMetadata: null,
+    canonicalContext: null,
     aiResult: null,
     validation: null,
     decision: null,
@@ -129,10 +143,24 @@ function conciseText(value, maximum = 220) {
   return `${text.slice(0, Math.max(0, maximum - 3)).trimEnd()}...`;
 }
 
-function acceptedReviewNotes(_aiResult = {}, _decision = {}, retainedExistingTitle = false) {
-  return retainedExistingTitle
-    ? 'Existing title retained: it already meets the supplied evidence and configured title rules.'
-    : 'AI marked the title complete after reviewing supplied evidence and rules; SKU and 80-character checks passed.';
+function acceptedReviewNotes(aiResult = {}, _decision = {}, retainedExistingTitle = false) {
+  const assembly = aiResult.titleStructureAssembly || {};
+  if (assembly.omittedForLength?.length) {
+    return 'Title updated from supplied evidence; lower-priority optional wording was omitted to meet the 80-character limit.';
+  }
+  if (assembly.omittedAsDuplicate?.length) {
+    return 'Title updated from supplied evidence; duplicate optional wording was omitted.';
+  }
+  const aiNotes = normalizeText(aiResult.titleReviewNotes);
+  const aiMarkedCompleted = normalizeText(aiResult.finalDisposition).toUpperCase() === 'COMPLETED' ||
+    normalizeText(aiResult.titleReviewStatus).toLocaleLowerCase('en-US') === 'completed';
+  if (aiMarkedCompleted && aiNotes && !/\b(?:needs review|unresolved|cannot verify|unsupported claim)\b/i.test(aiNotes)) {
+    return conciseText(aiNotes, 240);
+  }
+  if (retainedExistingTitle) {
+    return 'Existing title retained: it already meets the supplied evidence and configured title rules.';
+  }
+  return 'AI marked the title complete after reviewing supplied evidence and configured rules; SKU and 80-character checks passed.';
 }
 
 function conciseReviewNotes(aiResult = {}, decision = {}, fitmentReview = null) {
@@ -157,7 +185,10 @@ function conciseReviewNotes(aiResult = {}, decision = {}, fitmentReview = null) 
     return 'Needs Review: AI found conflicting source evidence. Confirm the correct listing detail.';
   }
   if (failure?.checkId?.endsWith('title-structure-assembly')) {
-    return 'Needs Review: The AI title could not be assembled from the configured structure. Check its title fields.';
+    const aiNote = normalizeText(aiResult.titleReviewNotes);
+    return aiNote && normalizeText(aiResult.titleReviewStatus).toLowerCase() === 'needs review'
+      ? conciseText(aiNote, 240)
+      : 'Needs Review: The title could not be assembled from the configured structure. Confirm the unresolved listing identity.';
   }
   if (failure?.checkId?.endsWith('invalid-fitment-date')) {
     const date = normalizeText(failure.message).match(/\(([^)]+)\)/)?.[1];
@@ -170,7 +201,8 @@ function conciseReviewNotes(aiResult = {}, decision = {}, fitmentReview = null) 
 
   const reason = normalizeText(decision.reviewReason || aiResult.titleReviewReason)
     .replace(/[_-]+/g, ' ');
-  const aiNeedsReview = normalizeText(aiResult.titleReviewStatus).toLowerCase() === 'needs review';
+  const aiNeedsReview = normalizeText(aiResult.finalDisposition).toUpperCase() === 'NEEDS_REVIEW' ||
+    normalizeText(aiResult.titleReviewStatus).toLowerCase() === 'needs review';
   const fitmentNote = fitmentReview?.verdict === 'REVIEW'
     ? normalizeText(fitmentReview.reason).match(/Earlier title finding:\s*(.+)$/i)?.[1] || fitmentReview.reason
     : '';
@@ -269,6 +301,11 @@ function buildRuleDecision({ sourceResolution = {}, ruleResolution = {}, validat
       }))
     })),
     aiRuleDecisions: {
+      finalDisposition: aiResult.finalDisposition || null,
+      blockingIssues: aiResult.blockingIssues || [],
+      calculatedTitle: aiResult.calculatedTitle || null,
+      calculatedCharacterCount: Number.isInteger(aiResult.calculatedCharacterCount)
+        ? aiResult.calculatedCharacterCount : null,
       categoryPriorityDetails: aiResult.categoryPriorityDetails || [],
       materialRestrictions: aiResult.materialRestrictions || [],
       restrictedTermDecisions: aiResult.restrictedTermDecisions || [],
@@ -284,8 +321,12 @@ function buildRuleDecision({ sourceResolution = {}, ruleResolution = {}, validat
 async function runTitleOptimizationRuntime({ listing = {}, options = {}, dependencies = {} } = {}) {
   const result = baseResult(listing);
   const logger = dependencies.logger || console;
-  const aiFollowupCallsEnabled = options.enableAiFollowupCalls === true;
-  const independentAiReviewEnabled = aiFollowupCallsEnabled && options.enableIndependentAiReview !== false;
+  // Production architecture: one semantic decision per listing. A second call may
+  // repair only an unusable transport/schema response; it must not reinterpret a
+  // valid semantic decision, compress a title, or independently review fitment.
+  const aiFollowupCallsEnabled = false;
+  const responseRetryEnabled = options.enableAiResponseRetry !== false;
+  const independentAiReviewEnabled = false;
   let snapshot;
   let sourceResolution;
   let ruleResolution;
@@ -304,10 +345,10 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
     const previousNormalized = previousTitle ? validateMechanicalTitle({ sourceResolution, ruleResolution,
       candidateTitle: previousTitle }).validatedTitle : null;
     const response = await dependencies.executeAi({ promptArtifact: { ...artifact, userPayload: { ...artifact.userPayload,
-      titleBudget: { maximumCharacters: 80, requiredSkuSuffix: suffix || null,
-        maximumCharactersBeforeSku: suffix ? Math.max(0, 80 - suffix.length - 1) : null,
-        previousTitleCharactersAfterSku: previousNormalized?.length ?? null,
-        instruction: 'Compose within this budget including spaces and the final SKU. Preserve configured mandatory terms and material fitment; optional MPN and enrichment yield first.' }
+      runtimeBudgetContext: {
+        requiredSkuSuffix: suffix || null,
+        previousTitleCharactersAfterSku: previousNormalized?.length ?? null
+      }
     } }, listing, options });
     return assembleTitleFromConfiguredSegments(response, ruleResolution, sourceResolution);
   };
@@ -389,6 +430,7 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
       applicableRules: ruleResolution
     });
     result.promptMetadata = promptArtifact?.metadata || null;
+    result.canonicalContext = promptArtifact?.userPayload?.canonicalListingContext || null;
   } catch (error) {
     return fail(result, RUNTIME_STATUSES.PROMPT_BUILD_FAILURE, error);
   }
@@ -408,20 +450,22 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
       violations: [{ checkId: 'invalid-fitment-date', message: reviewNotes }],
       warnings: []
     };
+    const existingTitle = normalizeText(promptArtifact?.userPayload?.existingTitle?.currentTitle ||
+      sourceResolution?.resolved?.fields?.title?.resolvedValue || sourceResolution?.normalized?.fields?.existingTitle?.value);
     result.decision = {
       decision: 'NEEDS_REVIEW',
-      finalTitle: '',
+      finalTitle: existingTitle,
       reviewRequired: true,
       reviewReason: 'Invalid Part Fitment date',
       reviewNotes,
       degradationChecks: [{ checkId: 'invalid-fitment-date', status: 'BLOCK', message: reviewNotes }]
     };
-    result.output = writableOutput({}, result.decision, '');
+    result.output = writableOutput({}, result.decision, existingTitle, existingTitle);
     result.output.generationSkipped = true;
     logger.info?.(
       `[Phase7.4 Runtime] recordId='${result.listing.recordId || ''}' ipn='${result.listing.ipn || ''}' ` +
       `config='${result.configuration.version || ''}' status='${result.status}' ` +
-      `acceptedTitle='' titleWriteAction='PRESERVE_ITEM_TITLE' ` +
+      `acceptedTitle='${result.output.title}' titleWriteAction='${result.output.title ? 'WRITE_ITEM_TITLE' : 'PRESERVE_ITEM_TITLE'}' ` +
       `fitmentResolution='${normalizeText(fitmentSelection.resolution)}' ` +
       `decision='NEEDS_REVIEW' reviewReason='Invalid Part Fitment date' ` +
       `failedChecks='invalid-fitment-date:${reviewNotes}' generationCalls=0 invalidValue='${issueValue}'`
@@ -433,21 +477,25 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
     try {
       if (typeof dependencies.executeAi !== 'function') throw new Error('Runtime AI executor is not configured.');
       aiResult = await executeAi(promptArtifact);
-      if (!normalizeText(aiResult?.generatedTitle)) throw new Error('Runtime AI response missing generatedTitle.');
+      assertRuntimeTitleAvailable(aiResult);
       result.aiResult = aiResult;
     } catch (error) {
-      const status = /missing generatedTitle|json|parse/i.test(String(error?.message || error))
+      const status = /missing generatedTitle|titleSegments|assembled title|json|parse/i.test(String(error?.message || error))
         ? RUNTIME_STATUSES.AI_RESPONSE_PARSE_FAILURE
         : RUNTIME_STATUSES.AI_FAILURE;
-      if (status !== RUNTIME_STATUSES.AI_RESPONSE_PARSE_FAILURE || !aiFollowupCallsEnabled) return fail(result, status, error);
+      const retryableFailure = status === RUNTIME_STATUSES.AI_RESPONSE_PARSE_FAILURE ||
+        isRetryableAiTransportFailure(error);
+      if (!retryableFailure || !responseRetryEnabled) return fail(result, status, error);
       try {
         aiResult = await executeAi({
           ...promptArtifact,
           userPayload: { ...promptArtifact.userPayload, correction: {
-            instruction: 'The previous response could not be parsed or lacked generatedTitle. Return the complete required JSON contract, using only the original supplied evidence.'
+            instruction: status === RUNTIME_STATUSES.AI_RESPONSE_PARSE_FAILURE
+              ? 'The previous response could not be parsed or did not produce a title from the configured titleSegments. Return the complete required JSON contract, using only the original supplied evidence.'
+              : 'The previous request failed before a usable response was received. Process the unchanged original evidence and return the complete required JSON contract.'
           } }
         });
-        if (!normalizeText(aiResult?.generatedTitle)) throw new Error('Runtime AI response missing generatedTitle.');
+        assertRuntimeTitleAvailable(aiResult);
         result.aiResult = aiResult;
       } catch (retryError) {
         return fail(result, RUNTIME_STATUSES.AI_RESPONSE_PARSE_FAILURE, retryError);
@@ -511,16 +559,16 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
           failures: failures.map(check => ({ checkId: check.checkId, field: check.field, message: check.message })),
           ...(focusedEvidence || {}),
           instruction: ruleContractFailure
-            ? 'Repair the exact listed failures using the cited source rows and all configured UI rules. Check whether each qualifier actually restricts the selected advertised application. If omitting it would broaden fitment or mislead buyer part selection, fit a concise truthful equivalent into generatedTitle by removing repeated wording and optional enrichment first; the description does not satisfy it. If it can be safely omitted without changing fitment or buyer selection, classify it omitted-safe and provide omissionReason instead of forcing it into the title. Do not repeat an unchanged title with the same unresolved material decisions. For a used Category Rule detail, cite supporting evidence if verified; otherwise remove the optional detail unless a Prefix Rule independently establishes it. Preserve mandatory restricted terms and the specific product identity. Return Completed only when the title and every structured decision agree; otherwise return Needs Review with a precise remaining source conflict or genuine 80-character limitation. Return the complete JSON contract.'
+            ? 'Repair the exact listed failures using the cited source rows and all configured UI rules. Check whether each qualifier actually restricts the selected advertised application. If omitting it would broaden fitment or mislead buyer part selection, fit a concise truthful equivalent into the appropriate titleSegments by removing repeated wording and optional enrichment first; the description does not satisfy it. If it can be safely omitted without changing fitment or buyer selection, classify it omitted-safe and provide omissionReason instead of forcing it into the title. Do not repeat an unchanged title with the same unresolved material decisions. For a used Category Rule detail, cite supporting evidence if verified; otherwise remove the optional detail unless a Prefix Rule independently establishes it. Preserve mandatory restricted terms and the specific product identity. Return Completed only when the assembled title and every structured decision agree; otherwise return Needs Review with a precise remaining source conflict or genuine 80-character limitation. Return titleSegments as the only title wording in the complete JSON contract.'
             : dependencies.validate || dependencies.decide
-            ? 'Correct every listed failure using the original supplied evidence and rules. Audit the previous title against the selected Part Fitment application and current title. For an invented citation, return an exact supplied citation. For an unsupported year or year gap, select only continuously covered cited years. For a changed make or model, restore the advertised supported make and model. Add any missing selected vehicle identity. For a side failure, use only the authoritative cited side. Remove an unsupported optional MPN; do not choose between conflicting authoritative MPN values. Identify useful distinguishing qualifiers that were omitted, remove overlapping or repeated part-name wording first, then rebuild the title in the exact selectedTitleStructure order. Keep useful verified details whenever the result fits within 80 characters; remove optional redundant details only as needed to remain within 80 characters. Recount all characters including spaces and place the verified SKU exactly once at the end. Preserve a verifiedVehicleDecision and its citation when supplied. Check all failures again before returning; do not repeat the failed title unchanged. Return the complete original output contract. Do not invent facts. Mark only unresolved material uncertainty Needs Review.'
-            : 'Correct the listed title failures using only the original supplied evidence. Preserve the advertised vehicle, supported side, genuinely limiting fitment, and configured title structure. If a material restriction is already stated in the title, report it as included. If an applicable qualifier can be safely omitted without broadening fitment or misleading part selection, mark it omitted-safe and provide omissionReason; otherwise add a truthful concise qualifier or mark Needs Review when unresolved or impossible to fit. Remove any prohibited or evidence-unsupported restricted term; return restrictedTermDecisions only for terms used in the corrected title. Cite supplied evidence IDs accurately, but do not change an otherwise safe title merely to repair citation formatting. Keep the complete title within 80 characters and place the verified SKU exactly once at the end. Remove repeated wording and optional MPN before material fitment. Return the complete JSON contract.'
+            ? 'Correct every listed failure using the original supplied evidence and rules. Audit the previous title against the selected Part Fitment application and current title. For an invented citation, return an exact supplied citation. For an unsupported year or year gap, select only continuously covered cited years. For a changed make or model, restore the advertised supported make and model. Add any missing selected vehicle identity. For a side failure, use only the authoritative cited side. Remove an unsupported optional MPN; do not choose between conflicting authoritative MPN values. Identify useful distinguishing qualifiers that were omitted, remove overlapping or repeated part-name wording first, then rebuild titleSegments in the exact selectedTitleStructure order. Keep useful verified details whenever the assembled result fits within 80 characters; remove optional redundant details only as needed to remain within 80 characters. Recount all characters including spaces and place the verified SKU exactly once at the end. Preserve a verifiedVehicleDecision and its citation when supplied. Check all failures again before returning; do not repeat the failed title unchanged. Return the complete original output contract with titleSegments as the only title wording. Do not invent facts. Mark only unresolved material uncertainty Needs Review.'
+            : 'Correct the listed title failures using only the original supplied evidence. Preserve the advertised vehicle, supported side, genuinely limiting fitment, and configured title structure. If a material restriction is already stated in the titleSegments, report it as included. If an applicable qualifier can be safely omitted without broadening fitment or misleading part selection, mark it omitted-safe and provide omissionReason; otherwise add a truthful concise qualifier to titleSegments or mark Needs Review when unresolved or impossible to fit. Remove any prohibited or evidence-unsupported restricted term; return restrictedTermDecisions only for terms used in the assembled title. Cite supplied evidence IDs accurately, but do not change an otherwise safe title merely to repair citation formatting. Keep the assembled title within 80 characters and place the verified SKU exactly once at the end. Remove repeated wording and optional MPN before material fitment. Return the complete JSON contract with titleSegments as the only title wording.'
         }
       }
     };
     try {
       const correctedAi = await executeAi(correctionPrompt);
-      if (!normalizeText(correctedAi?.generatedTitle)) throw new Error('Correction response missing generatedTitle.');
+      assertRuntimeTitleAvailable(correctedAi, 'Correction');
       const correctedValidation = validateAiResult(correctionPrompt, correctedAi);
       const correctedDecision = (dependencies.decide || decideAiTitle)({
         snapshot, sourceResolution, ruleResolution, promptArtifact: correctionPrompt, validationResult: correctedValidation,
@@ -563,13 +611,13 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
           failures: (decision.degradationChecks || [])
             .filter(check => ['FAIL', 'BLOCK'].includes(check?.status))
             .map(check => ({ checkId: check.checkId, field: check.field, message: check.message })),
-          instruction: `Compression-only correction. The previous title is ${overLimitTitle.length} characters and must be 80 characters or fewer including spaces and the final SKU. Return a different, shorter title. Preserve supported year/make/model, product identity, material fitment, side when verified, and SKU exactly once at the end. Judge each phrase using this listing's evidence; remove only wording that is genuinely redundant or optional here. If suggestedShorterTitle is provided, evaluate it against every applicable rule and fitment condition; use it only if truthful, otherwise produce a different safe title. First check whether an optional manufacturer part number can be omitted without violating the selected structure or an applicable mandatory rule; do not sacrifice a material fitment detail to keep an optional MPN. Do not assume that a product-function or placement word is expendable because it seems redundant in another listing. Recount the complete title before returning JSON. Do not truncate words or invent facts.`
+          instruction: `Compression-only correction. The previous assembled title is ${overLimitTitle.length} characters and must be 80 characters or fewer including spaces and the final SKU. Return corrected titleSegments that assemble to a shorter title. Preserve supported year/make/model, product identity, material fitment, side when verified, and SKU exactly once at the end. Judge each phrase using this listing's evidence; remove only wording that is genuinely redundant or optional here. If suggestedShorterTitle is provided, evaluate it against every applicable rule and fitment condition; use it only if truthful, otherwise produce different safe segment values. First check whether an optional manufacturer part number can be omitted without violating the selected structure or an applicable mandatory rule; do not sacrifice a material fitment detail to keep an optional MPN. Do not assume that a product-function or placement word is expendable because it seems redundant in another listing. Recount the complete assembled title before returning JSON. Do not truncate words or invent facts. Do not output generatedTitle; the runtime assembles it from titleSegments.`
         }
       }
     };
     try {
       const compressedAi = await executeAi(compressionPrompt);
-      if (!normalizeText(compressedAi?.generatedTitle)) throw new Error('Compression response missing generatedTitle.');
+      assertRuntimeTitleAvailable(compressedAi, 'Compression');
       const compressedValidation = validateAiResult(compressionPrompt, compressedAi);
       const compressedDecision = (dependencies.decide || decideAiTitle)({
         snapshot, sourceResolution, ruleResolution, promptArtifact: compressionPrompt,
@@ -611,14 +659,14 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
           previousTitleCharacters: previousTitle.length,
           originalReviewReason: normalizeText(aiResult.titleReviewReason),
           instruction: claimedLengthReview
-            ? `Your previous title is ${previousTitle.length} characters including SKU, so its length does not establish that verified details cannot fit within 80. Reassess the existing title and all supplied evidence and UI rules. Preserve the verified product identity from the existing title; never substitute a broader or different part merely to shorten it. Rebuild the title with the selected vehicle, material fitment restrictions, and selectedTitleStructure before optional enrichment. Use remaining space for the most important verified details, removing only genuinely redundant or lower-priority wording. Count the complete corrected candidate including spaces and SKU. Return Completed only if it is accurate, supported, follows the configured rules, and is no worse than the existing title; otherwise keep Needs Review with a specific unresolved evidence issue, not an untested length claim. Return the full original output contract, including descriptions.`
-            : 'Your previous title contains a year, but you reported Missing verified year. Verify the advertised year or range against the supplied Part Fitment and source evidence, including the existing-title year fallback only when Part Fitment is unavailable. If the year is supported and all other rules pass, return a corrected Completed title. If it is not supported, keep Needs Review and explain precisely which year or coverage lacks evidence. Preserve product identity, material restrictions, the selected title structure, and the complete output contract.'
+            ? `Your previous assembled title is ${previousTitle.length} characters including SKU, so its length does not establish that verified details cannot fit within 80. Reassess the existing title and all supplied evidence and UI rules. Preserve the verified product identity from the existing title; never substitute a broader or different part merely to shorten it. Rebuild titleSegments with the selected vehicle, material fitment restrictions, and selectedTitleStructure before optional enrichment. Use remaining space for the most important verified details, removing only genuinely redundant or lower-priority wording. Count the complete assembled candidate including spaces and SKU. Return Completed only if it is accurate, supported, follows the configured rules, and is no worse than the existing title; otherwise keep Needs Review with a specific unresolved evidence issue, not an untested length claim. Return titleSegments as the only title wording in the full output contract, including descriptions.`
+            : 'Your previous title contains a year, but you reported Missing verified year. Verify the advertised year or range against the supplied Part Fitment and source evidence, including the existing-title year fallback only when Part Fitment is unavailable. If the year is supported and all other rules pass, return corrected titleSegments that assemble to a Completed title. If it is not supported, keep Needs Review and explain precisely which year or coverage lacks evidence. Preserve product identity, material restrictions, the selected title structure, and the complete output contract; do not return a separate generatedTitle.'
         }
       }
     };
     try {
       const correctedAi = await executeAi(correctionPrompt);
-      if (!normalizeText(correctedAi?.generatedTitle)) throw new Error('AI review correction returned no title.');
+      assertRuntimeTitleAvailable(correctedAi, 'AI review correction');
       const correctedValidation = validateAiResult(correctionPrompt, correctedAi);
       let correctedDecision = (dependencies.decide || decideAiTitle)({
         snapshot, sourceResolution, ruleResolution, promptArtifact: correctionPrompt,
@@ -706,9 +754,9 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
             originalReviewReason: normalizeText(aiResult.titleReviewReason),
             originalReviewNotes: normalizeText(aiResult.titleReviewNotes),
             independentReview: preliminaryReview,
-            instruction: 'Reconsider your original Needs Review using the supplied evidence and independent review. Address your own specific concern directly; the independent PASS alone does not prove it is resolved. Return Completed only if you can now support the complete final title under every applicable rule. Otherwise keep Needs Review with a precise remaining reason. Do not weaken fitment, product identity, or other material details merely to obtain Completed. Return the complete original output contract.'
+            instruction: 'Reconsider your original Needs Review using the supplied evidence and independent review. Address your own specific concern directly; the independent PASS alone does not prove it is resolved. Return Completed only if you can now support the complete title assembled from titleSegments under every applicable rule. Otherwise keep Needs Review with a precise remaining reason. Do not weaken fitment, product identity, or other material details merely to obtain Completed. Return the complete original output contract with titleSegments as the only title wording.'
           } } });
-        if (!normalizeText(reconsideredAi?.generatedTitle)) throw new Error('Review recovery returned no title.');
+        assertRuntimeTitleAvailable(reconsideredAi, 'Review recovery');
         const reconsideredValidation = validateAiResult(promptArtifact, reconsideredAi);
         const reconsideredDecision = (dependencies.decide || decideAiTitle)({
           snapshot, sourceResolution, ruleResolution, promptArtifact,
@@ -746,10 +794,10 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
             previousTitle: normalizeText(decision.finalTitle),
             fitmentReview: review,
             verifiedVehicleDecision,
-            instruction: 'An independent review found a material fitment problem in the final title. Correct the cited problem using the original listing evidence and configured title structure. Keep the vehicle advertised in the current title; another compatible make or model is not an automatic replacement. A condition that applies only to some years must not be applied to every year or omitted so that restricted years appear unrestricted. Check every title-level restriction against each selected year and variant. Keep the advertised application and all required restrictions truthful. Remove optional MPN, repeated part terms, and filler before a material fitment condition. Preserve the supplied verifiedVehicleDecision and its exact citation when the corrected title keeps that same application. If no accurate title fits within 80 characters, return Needs Review with a precise explanation. Do not remove a material restriction merely to pass review. Return the complete original output contract.'
+            instruction: 'An independent review found a material fitment problem in the final title. Correct the cited problem using the original listing evidence and configured title structure. Keep the vehicle advertised in the current title; another compatible make or model is not an automatic replacement. A condition that applies only to some years must not be applied to every year or omitted so that restricted years appear unrestricted. Check every title-level restriction against each selected year and variant. Keep the advertised application and all required restrictions truthful. Remove optional MPN, repeated part terms, and filler before a material fitment condition. Preserve the supplied verifiedVehicleDecision and its exact citation when the corrected title keeps that same application. If no accurate title fits within 80 characters, return Needs Review with a precise explanation. Do not remove a material restriction merely to pass review. Return titleSegments as the only title wording in the complete output contract.'
           } }
         });
-        if (!normalizeText(correctedAi?.generatedTitle)) throw new Error('Fitment correction returned no title.');
+        assertRuntimeTitleAvailable(correctedAi, 'Fitment correction');
         if (!correctedAi.vehicleDecision && verifiedVehicleDecision) {
           correctedAi.vehicleDecision = verifiedVehicleDecision;
         }
@@ -805,6 +853,7 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
       `fitmentReview=${JSON.stringify(result.fitmentReview)} ` +
       `sideDecision=${JSON.stringify(aiResult.sideDecision || null)} ` +
       `vehicleDecision=${JSON.stringify(validation.vehicleVerification || aiResult.vehicleDecision || null)} ` +
+      `canonicalContext=${JSON.stringify(result.canonicalContext)} ` +
       `attempts=${JSON.stringify(result.attempts)} ` +
       `categoryPriorityDetails=${categoryPriorityDetailsSummary(aiResult)} ` +
       `ruleDecision=${JSON.stringify(result.ruleDecision)}`

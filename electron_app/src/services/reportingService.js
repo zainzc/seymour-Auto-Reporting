@@ -12,7 +12,7 @@ async function getInvoices({ dateFrom, dateTo, salesperson }) {
   const pool = getDB();
   
   let query = `
-     WITH FreightCredits AS (
+   WITH FreightCredits AS (
     /* Pre-calculate total freight credit per invoice */
     SELECT 
         InvoiceID, 
@@ -253,24 +253,182 @@ SELECT
 
 
     /* ============================================================
-       PAYMENT TYPE
-       ============================================================ */
-    CASE
-        WHEN ISNULL(i.TotalPaymentCheck, 0) <> 0
-            THEN 'Check'
+   PAYMENT TYPE
 
-        WHEN ISNULL(i.TotalPaymentCash, 0) <> 0
-            THEN 'Cash'
+   Detects every payment method used on the invoice.
+   Multiple methods are returned as:
+   Multiple: Cash + VISA
 
-        WHEN ISNULL(i.TotalPaymentCharge, 0) <> 0
-            THEN 'Charge'
+   TotalPaymentOther and TotalOtherPayment are treated as the
+   same Other/eBay payment method.
+   ============================================================ */
+CASE
+    WHEN
+        (
+            CASE
+                WHEN ISNULL(i.TotalPaymentCheck, 0) <> 0
+                THEN 1 ELSE 0
+            END
+            +
+            CASE
+                WHEN ISNULL(i.TotalPaymentCash, 0) <> 0
+                THEN 1 ELSE 0
+            END
+            +
+            CASE
+                WHEN ISNULL(i.TotalPaymentCharge, 0) <> 0
+                THEN 1 ELSE 0
+            END
+            +
+            CASE
+                WHEN ISNULL(i.TotalPaymentCreditCard, 0) <> 0
+                THEN 1 ELSE 0
+            END
+            +
+            CASE
+                WHEN ISNULL(i.TotalPaymentDebitCard, 0) <> 0
+                THEN 1 ELSE 0
+            END
+            +
+            CASE
+                WHEN ISNULL(i.TotalPaymentPayPal, 0) <> 0
+                THEN 1 ELSE 0
+            END
+            +
+            CASE
+                WHEN
+                    ISNULL(i.TotalPaymentOther, 0) <> 0
+                    OR ISNULL(i.TotalOtherPayment, 0) <> 0
+                THEN 1 ELSE 0
+            END
+        ) > 1
+    THEN
+        'Multiple: ' +
+        STUFF(
+            CASE
+                WHEN ISNULL(i.TotalPaymentCheck, 0) <> 0
+                THEN ' + Check'
+                ELSE ''
+            END
+            +
+            CASE
+                WHEN ISNULL(i.TotalPaymentCash, 0) <> 0
+                THEN ' + Cash'
+                ELSE ''
+            END
+            +
+            CASE
+                WHEN ISNULL(i.TotalPaymentCharge, 0) <> 0
+                THEN ' + Charge'
+                ELSE ''
+            END
+            +
+            CASE
+                WHEN ISNULL(i.TotalPaymentCreditCard, 0) <> 0
+                THEN
+                    ' + ' +
+                    COALESCE(
+                        NULLIF(
+                            LTRIM(RTRIM(cc.CreditCardDescription)),
+                            ''
+                        ),
+                        'Credit Card'
+                    )
+                ELSE ''
+            END
+            +
+            CASE
+    WHEN ISNULL(i.TotalPaymentDebitCard, 0) <> 0
+    THEN
+        ' + ' +
+        COALESCE(
+            NULLIF(
+                LTRIM(RTRIM(cc.CreditCardDescription)),
+                ''
+            ),
+            'Debit Card'
+        )
+    ELSE ''
+END
+            +
+            CASE
+                WHEN ISNULL(i.TotalPaymentPayPal, 0) <> 0
+                THEN ' + PayPal'
+                ELSE ''
+            END
+            +
+            CASE
+                WHEN
+                    ISNULL(i.TotalPaymentOther, 0) <> 0
+                    OR ISNULL(i.TotalOtherPayment, 0) <> 0
+                THEN
+                    ' + ' +
+                    COALESCE(
+                        NULLIF(
+                            LTRIM(
+                                RTRIM(
+                                    opt.OtherPaymentTypeDescription
+                                )
+                            ),
+                            ''
+                        ),
+                        'Other'
+                    )
+                ELSE ''
+            END,
+            1,
+            3,
+            ''
+        )
 
-        WHEN i.CreditCardType IS NOT NULL
-            THEN cc.CreditCardDescription
+    WHEN ISNULL(i.TotalPaymentCheck, 0) <> 0
+        THEN 'Check'
 
-        ELSE opt.OtherPaymentTypeDescription
-    END AS PaymentType,
+    WHEN ISNULL(i.TotalPaymentCash, 0) <> 0
+        THEN 'Cash'
 
+    WHEN ISNULL(i.TotalPaymentCharge, 0) <> 0
+        THEN 'Charge'
+
+    WHEN ISNULL(i.TotalPaymentCreditCard, 0) <> 0
+        THEN COALESCE(
+            NULLIF(
+                LTRIM(RTRIM(cc.CreditCardDescription)),
+                ''
+            ),
+            'Credit Card'
+        )
+
+    WHEN ISNULL(i.TotalPaymentDebitCard, 0) <> 0
+    THEN COALESCE(
+        NULLIF(
+            LTRIM(RTRIM(cc.CreditCardDescription)),
+            ''
+        ),
+        'Debit Card'
+    )
+
+    WHEN ISNULL(i.TotalPaymentPayPal, 0) <> 0
+        THEN 'PayPal'
+
+    WHEN
+        ISNULL(i.TotalPaymentOther, 0) <> 0
+        OR ISNULL(i.TotalOtherPayment, 0) <> 0
+        THEN COALESCE(
+            NULLIF(
+                LTRIM(
+                    RTRIM(
+                        opt.OtherPaymentTypeDescription
+                    )
+                ),
+                ''
+            ),
+            'Other'
+        )
+        
+
+    ELSE NULL
+END AS PaymentType,
 
     /* ============================================================
        VENDOR / PURCHASE ORDER
@@ -389,6 +547,14 @@ LEFT JOIN LineFreight lf
 
 /* ================================================================
    PURCHASE ORDER LOOKUP
+
+   For P-stock, match both:
+   1. The exact PO number represented by StockTicketNumber
+   2. The inventory/interchange number within that PO
+
+   Example:
+   Stock P21592 must use PO 21592, not another PO containing
+   the same interchange number.
    ================================================================ */
 OUTER APPLY (
     SELECT TOP 1
@@ -398,21 +564,31 @@ OUTER APPLY (
 
     FROM dbo.PURCHASE_ORDER_LINEITEM poli
 
-    WHERE poli.InventoryNumber = inv.InventoryNumber
+    INNER JOIN dbo.PURCHASE_ORDER poMatch
+        ON poMatch.PurchaseOrderID = poli.PurchaseOrderID
+
+    WHERE inv.StockTicketNumber LIKE 'P%'
+
+      AND LTRIM(RTRIM(CONVERT(varchar(50), poMatch.PONumber)))
+          =
+          LTRIM(RTRIM(SUBSTRING(inv.StockTicketNumber, 2, 50)))
+
+      AND poli.InventoryNumber = inv.InventoryNumber
 
     ORDER BY
         CASE
             WHEN poli.DateReceived IS NULL THEN 1
             ELSE 0
         END,
-        poli.DateReceived DESC
+        poli.DateReceived DESC,
+        poli.PurchaseOrderID DESC
 ) poli1
 
 
 LEFT JOIN dbo.PURCHASE_ORDER po
     ON po.PurchaseOrderID = poli1.PurchaseOrderID
 
-
+    
     WHERE i.DateCreated >= @dateFrom 
       AND i.DateCreated < DATEADD(day, 1, @dateTo)
   `;

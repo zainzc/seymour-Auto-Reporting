@@ -138,11 +138,15 @@ test('builds deterministic prompt artifact with output contract and no giant pro
   assert.equal(first.metadata.prefixRuleId, 'prefix-0641');
   assert.deepEqual(first.metadata.categoryRuleIds, ['cat-mirror', 'cat-prefix']);
   assert.deepEqual(first.metadata.systemRuleIds, ['SR-01', 'SR-05', 'SR-06', 'SR-07', 'SR-14']);
+  assert.equal(first.userPayload.canonicalListingContext.contractVersion, 1);
+  assert.equal(first.userPayload.canonicalListingContext.policy.vehicleIdentityIsAtomic, true);
+  assert.deepEqual(first.userPayload.canonicalListingContext.applicableRuleIds.titleStructure,
+    ['structure-custom-mirror']);
 
   const text = `${first.systemMessage}\n${JSON.stringify(first.userPayload)}`;
   assert.doesNotMatch(text, /GIANT PROMPT|DIFFERENT GIANT PROMPT/);
   assert.match(text, /valid JSON only/i);
-  for (const key of ['generatedTitle', 'generatedDescription', 'shortDescription', 'reasoningSummary', 'titleReviewStatus', 'titleReviewReason', 'titleReviewNotes']) {
+  for (const key of ['generatedDescription', 'shortDescription', 'reasoningSummary', 'finalDisposition', 'blockingIssues', 'calculatedTitle', 'titleAction', 'titleSegments', 'titleReviewReason', 'titleReviewNotes']) {
     assert.match(text, new RegExp(key));
   }
   assert.match(text, /80 characters.*hard maximum/i);
@@ -176,35 +180,34 @@ test('AI payload prefers exact reuse only after checking the current title again
   const instructions = artifact.userPayload.titlePolicy.instructions.join(' ');
 
   assert.equal(artifact.userPayload.existingTitle.currentTitle, '2011 Honda Door Mirror 00123');
-  assert.match(instructions, /assess the existing title before drafting a replacement/i);
-  assert.match(instructions, /exactly unchanged/i);
+  assert.match(instructions, /audit the existing title before drafting/i);
+  assert.match(instructions, /retain a compliant title byte-for-byte/i);
   assert.match(instructions, /selectedTitleStructure/i);
-  assert.match(instructions, /applicable.*UI rules/i);
+  assert.match(instructions, /every applicable UI rule/i);
   assert.match(instructions, /80.character.*SKU/i);
   assert.match(instructions, /do not rewrite.*cosmetic/i);
-  assert.match(instructions, /rewrite.*only when/i);
-  assert.match(instructions, /titleReviewReason.*Existing title retained - already compliant/i);
-  assert.match(instructions, /retaining.*title.*generatedDescription.*shortDescription/i);
-  assert.match(instructions, /product identity.*existing title.*generatedTitle/i);
-  assert.match(instructions, /claimed.*80.character.*actual.*candidate/i);
+  assert.match(instructions, /otherwise use REWRITE/i);
+  assert.match(instructions, /Retaining still requires generatedDescription and shortDescription/i);
+  assert.match(instructions, /product identity.*existing title.*titleSegments/i);
+  assert.match(instructions, /literal JavaScript-style character count/i);
   assert.match(instructions, /generic.*Features.*optional evidence/i);
   assert.match(instructions, /build.date.*cutoff.*year/i);
   assert.match(instructions, /currentTitleYearFallback.*Part Fitment.*unavailable/i);
-  assert.match(instructions, /ruleSelfAudit.*existing title.*generatedTitle/i);
+  assert.match(instructions, /final audit.*calculatedTitle/i);
 });
 
 test('AI repairs an evidence-supported missing qualifier before its single final response', () => {
   const artifact = buildTitleOptimizationRuntimePrompt(buildInputs());
   const instructions = artifact.userPayload.titlePolicy.instructions.join(' ');
 
-  assert.match(instructions, /If a supported qualifier is needed to keep the title's implied fitment accurate, revise generatedTitle before returning JSON/i);
-  assert.match(instructions, /only the final title/i);
-  assert.match(instructions, /materialRestrictions.*sourceRowIds.*verbatim evidence excerpt.*year\/variant scope/i);
-  assert.match(instructions, /omitted-safe.*omissionReason/i);
-  assert.match(instructions, /Do not use needs-review merely to mean a detail was considered or is absent/i);
-  assert.match(instructions, /After any revision.*recount.*80.character.*SKU.*Title Structure/i);
-  assert.match(instructions, /Needs Review only when.*cannot.*truthfully.*fit.*80.characters|Needs Review only when.*genuine.*conflict/i);
-  assert.match(instructions, /description.*does not.*satisfy.*title/i);
+  assert.match(instructions, /include a material qualifier with concise supported wording/i);
+  assert.match(instructions, /return every required segment/i);
+  assert.match(instructions, /return evidenceIds and exact scope/i);
+  assert.match(instructions, /SAFE_TO_OMIT means omission does not change buyer selection/i);
+  assert.match(instructions, /BLOCKING is reserved for a genuine unresolved advertised-scope conflict/i);
+  assert.match(instructions, /assemble the exact segment values plus SKU.*calculatedTitle/i);
+  assert.match(instructions, /Return Needs Review only for.*genuine unresolved material conflict/i);
+  assert.match(instructions, /every factual description claim must agree with selected evidence and calculatedTitle/i);
 });
 
 test('generic Features remain visible to AI without becoming a required title segment', () => {
@@ -215,6 +218,32 @@ test('generic Features remain visible to AI without becoming a required title se
   assert.equal(prompt.userPayload.resolvedListing.authoritativeValues.keyFitmentDetail, undefined);
   assert.ok(prompt.userPayload.resolvedListing.categoryPriorityEvidenceSources.some(item =>
     item.source === 'Item Specifics:Features' && item.evidence === 'Easy Installation'));
+});
+
+test('specific supported product identity outranks a broad category label', () => {
+  const inputs = buildInputs();
+  inputs.listingResolution.normalized.fields.existingTitle.value =
+    '2010 Volkswagen Golf Automatic Headlight Dimmer 1568947';
+  inputs.listingResolution.resolved.fields.part = {
+    field: 'part',
+    candidates: [
+      { source: 'currentEbay', value: 'Automatic Headlight Dimmer', priority: 2 },
+      { source: 'categoryConditions', value: 'Other Starters, Alternators, ECUs & Wiring', priority: 4 }
+    ],
+    conflicts: [],
+    resolvedValue: 'Other Starters, Alternators, ECUs & Wiring',
+    resolvedSource: 'categoryConditions',
+    missing: false
+  };
+
+  const artifact = buildTitleOptimizationRuntimePrompt(inputs);
+  const identity = artifact.userPayload.requiredDecisionCoverage.productIdentityEvidence;
+  const instructions = artifact.userPayload.titlePolicy.instructions.join(' ');
+
+  assert.equal(identity.partCandidates[0].specificityRole, 'specific-listing-evidence');
+  assert.equal(identity.partCandidates[1].specificityRole, 'broad-category-evidence');
+  assert.match(identity.policy, /broad category.*must not replace.*specific supported product identity/i);
+  assert.match(instructions, /broad category.*must not replace.*specific supported product identity/i);
 });
 
 test('sends title-year fallback and general AI redundancy instructions', () => {
@@ -236,14 +265,12 @@ test('sends title-year fallback and general AI redundancy instructions', () => {
   assert.equal(evidence.currentTitleYearFallback.value, '2013-2015');
   assert.equal(evidence.currentTitleYearFallback.useOnlyWhenPartFitmentUnavailable, true);
   assert.equal(evidence.importantExistingTitleDetails, undefined);
-  assert.match(text, /Keep useful verified details when the title fits within 80 characters/);
-  assert.match(text, /Do not rely on a fixed list of protected words/);
-  assert.match(text, /exact field and literal segment order/);
-  assert.match(text, /Final audit: compare every material vehicle, fitment, product, and side claim/);
-  assert.match(text, /Replace duplicate wording with useful verified details/);
-  assert.match(text, /recount the title including spaces and final SKU/);
-  assert.match(text, /Never wrap an evidence citation in quotation marks/);
-  assert.match(text, /remaining characters for the highest-impact useful qualifiers/);
+  assert.match(text, /Preserve a useful supported, non-conflicting existing-title detail/i);
+  assert.match(text, /remove duplicate wording, optional enrichment, and optional MPN/i);
+  assert.match(text, /configured order and appends the verified SKU once/i);
+  assert.match(text, /Final audit title and descriptions together/i);
+  assert.match(text, /literal JavaScript-style character count/i);
+  assert.match(text, /Allocate space to supported vehicle identity, product identity, and material qualifiers/i);
   assert.equal(artifact.userPayload.outputContract.requiredJsonKeys.includes('detailAssessment'), false);
 });
 
@@ -291,14 +318,14 @@ test('treats a structured single year as evidence while AI selects a supported f
   assert.match(text, /adjacent/i);
   assert.match(text, /evaluate each original clause in sourceRows/i);
   assert.match(text, /donor year alone cannot select or narrow/i);
-  assert.match(text, /restrictions that apply to only some selected years or variants/i);
+  assert.match(text, /scope all material qualifiers to their exact rows, years, and variants/i);
   assert.match(text, /do not drop verified advertised years/i);
-  assert.match(text, /cite every selected row ID in source/i);
-  assert.match(text, /build dates, VIN splits, engine or transmission variants, body styles, trims, cab types, door counts/i);
+  assert.match(text, /put every selected eligible\/source row ID in evidenceIds/i);
+  assert.match(text, /build-date cutoffs, VIN splits, engines, transmissions, body styles, trims, cab\/door variants/i);
   assert.match(text, /malformed, impossible, or internally inconsistent/i);
-  assert.match(text, /cannot be represented accurately within 80 characters/i);
-  assert.match(text, /before drafting generatedTitle.*qualifier/i);
-  assert.match(text, /optional.*part number.*before.*fitment restriction/i);
+  assert.match(text, /no truthful title preserving material details can fit within 80 characters/i);
+  assert.match(text, /include a material qualifier with concise supported wording/i);
+  assert.match(text, /always remove optional MPN before material qualifiers/i);
   assert.equal(listing.titleFitmentCandidates.decisionPolicy.owner, 'AI');
   assert.deepEqual(listing.titleFitmentCandidates.decisionPolicy.allowedOutcomes, [
     'COMBINE_COMPATIBLE_CONTINUOUS_ROWS',
@@ -341,9 +368,10 @@ test('separates an advertised Fits range from a single structured year and prese
   assert.equal(selection.eligibleCandidates.length, 2);
   assert.match(selection.decisionPolicy.instruction, /preserve.*complete.*range.*continuously support/i);
   assert.match(selection.decisionPolicy.instruction, /do not narrow.*donor year/i);
-  assert.match(prompt, /existing title Fits clause/i);
-  assert.match(prompt, /year.*restrictions scoped/i);
-  assert.match(prompt, /never expand beyond continuously cited fitment/i);
+  assert.equal(selection.advertisedYearScope.yearRange, '2007-2012');
+  assert.match(prompt, /text after Fits is advertised fitment/i);
+  assert.match(prompt, /preserve the existing advertised vehicle and year scope/i);
+  assert.match(prompt, /never bridge gaps.*expand coverage/i);
 });
 
 test('keeps distinct fitment applications ambiguous even when donor facts match one candidate', () => {
@@ -628,12 +656,12 @@ test('fitment instructions compare original application rows without treating va
   const instructions = artifact.userPayload.titlePolicy.instructions.join(' ');
 
   assert.match(instructions, /inspect every original clause in titleFitmentCandidates.sourceRows/i);
-  assert.match(instructions, /qualifiers in separate clauses describe separate alternatives and are not automatically cumulative/i);
-  assert.match(instructions, /titleReviewStatus is the sole final title disposition/i);
-  assert.match(instructions, /revise generatedTitle before returning JSON/i);
+  assert.match(instructions, /separate clauses are alternatives and are not automatically cumulative/i);
+  assert.match(instructions, /finalDisposition is the single semantic status/i);
+  assert.match(instructions, /include a material qualifier with concise supported wording/i);
 });
 
-test('requires the exact authoritative make in its own title segment', () => {
+test('requires make and model to come from the same selected application', () => {
   const inputs = buildInputs({
     'Item Title': '2004 Ford Truck Explorer Speedometer 12345',
     'C:Brand': 'Ford Truck',
@@ -643,9 +671,8 @@ test('requires the exact authoritative make in its own title segment', () => {
   const instructions = artifact.userPayload.titlePolicy.instructions.join(' ');
 
   assert.equal(artifact.userPayload.resolvedListing.authoritativeValues.brandMake.value, 'Ford Truck');
-  assert.match(instructions, /exact resolved brandMake value.*make segment/i);
-  assert.match(instructions, /keep the selected model in its own Model segment/i);
-  assert.match(instructions, /do not shorten, remove, reorder, or merge words from the authoritative make/i);
+  assert.match(instructions, /make and model together from the same selected advertised application/i);
+  assert.match(instructions, /structured brandMake is a source candidate/i);
 });
 
 test('requires omission reasons to stay within supplied fitment evidence', () => {
@@ -653,9 +680,10 @@ test('requires omission reasons to stay within supplied fitment evidence', () =>
   const instructions = artifact.userPayload.titlePolicy.instructions.join(' ');
 
   assert.match(instructions, /do not justify an omission with general automotive or product knowledge/i);
-  assert.match(instructions, /absence of a qualifier from a row is unknown, not proof that the qualifier applies or does not apply/i);
+  assert.match(instructions, /absence of a qualifier from a row is unknown/i);
   assert.match(instructions, /do not claim a qualifier applies to every selected row unless each cited row supports it/i);
-  assert.match(instructions, /if available evidence cannot resolve whether omitting it would materially change compatibility or buyer part selection.*return Needs Review/i);
+  assert.match(instructions, /available evidence.*omission.*buyer selection/i);
+  assert.match(instructions, /include it truthfully when possible; otherwise return Needs Review/i);
 });
 
 test('marks malformed fitment unavailable and requires another supplied source', () => {
@@ -709,10 +737,10 @@ test('serializes selected structure, terminology, synonyms, prefix, categories, 
   assert.equal(artifact.userPayload.outputContract.requiredJsonKeys.includes('safetyDecision'), false);
   assert.equal(artifact.userPayload.outputContract.requiredJsonKeys.includes('selectedTitleFacts'), false);
   assert.equal(artifact.userPayload.outputContract.requiredJsonKeys.includes('removedTitleDetails'), false);
-  assert.match(JSON.stringify(policy.instructions), /Final audit: compare every material vehicle/i);
-  assert.match(JSON.stringify(policy.instructions), /correct any unsupported, contradictory, or meaning-changing wording/i);
-  assert.match(JSON.stringify(policy.instructions), /Needs Review only when/i);
-  assert.match(JSON.stringify(policy.instructions), /Use included when the final title states/i);
+  assert.match(JSON.stringify(policy.instructions), /Final audit title and descriptions together/i);
+  assert.match(JSON.stringify(policy.instructions), /repair contradictions before returning/i);
+  assert.match(JSON.stringify(policy.instructions), /Return Needs Review only for/i);
+  assert.match(JSON.stringify(policy.instructions), /INCLUDED identifies the concise title wording/i);
   assert.doesNotMatch(JSON.stringify(policy.instructions), /optional_omission|claims array|safeToPublish/i);
 });
 
@@ -727,9 +755,9 @@ test('sends optional segment metadata and clear omission rules to the AI', () =>
   assert.equal(selected.optional, true);
   assert.equal(selected.required, false);
   assert.equal(selected.omitIfUnavailable, true);
-  assert.match(instructions, /optional=true segments.*include the verified value/i);
-  assert.match(instructions, /Return exactly one titleSegments entry for every required segment/i);
-  assert.match(instructions, /An optional=true segment may be omitted from titleSegments/i);
+  assert.match(instructions, /OPTIONAL_SELECTED may use removable=true only when omission is nonmaterial and safe/i);
+  assert.match(instructions, /Return every required segment/i);
+  assert.match(instructions, /OPTIONAL_OMITTED has an empty value/i);
   assert.doesNotMatch(instructions, /Return exactly one titleSegments entry for every configured segment/i);
 });
 
@@ -871,7 +899,7 @@ test('keeps exact 629 model ambiguity reviewable without overriding source prior
   assert.equal(artifact.userPayload.resolvedListing.supportingAndConflictingEvidence.model.aiMayOverrideWinner, true);
   assert.equal(artifact.userPayload.titlePolicy.deterministicTitlePart.value, 'Wiper Turn Signal Multifunction Switch');
   assert.equal(artifact.userPayload.resolvedListing.titleEvidence.partFitment.titleIdentityAllowed, true);
-  assert.match(JSON.stringify(artifact.userPayload.titlePolicy), /compressed model identifiers/i);
+  assert.match(JSON.stringify(artifact.userPayload.titlePolicy), /Normalize compressed models/i);
   assert.match(JSON.stringify(artifact.userPayload.titlePolicy), /preserve all corroborated model names/i);
   assert.doesNotMatch(JSON.stringify(artifact.userPayload), /derive the best title|Choose the displayed title year/);
 });
@@ -888,7 +916,7 @@ test('AI payload marks category details pending and supplies auditable evidence 
   assert.equal(evidenceSources.some(item => item.source.startsWith('Item Specifics:')), true);
   assert.equal(evidenceSources.every(item => /^evidence-\d{3}$/.test(item.id)), true);
   assert.equal(new Set(evidenceSources.map(item => item.id)).size, evidenceSources.length);
-  assert.match(JSON.stringify(artifact.userPayload.titlePolicy.instructions), /only verified Category Rule priority details/i);
+  assert.match(JSON.stringify(artifact.userPayload.titlePolicy.instructions), /use only verified details/i);
   assert.match(JSON.stringify(artifact.userPayload.outputContract), /categoryPriorityDetails/);
 });
 
@@ -919,20 +947,22 @@ test('AI payload requires structured rule decisions from the same generation cal
   for (const key of ['materialRestrictions', 'restrictedTermDecisions', 'titleSegments', 'ruleSelfAudit']) {
     assert.equal(required.includes(key), true, key);
   }
-  assert.match(instructions, /materialRestrictions/);
-  assert.match(instructions, /when no parsed fitment row exists.*evidence ID/i);
+  assert.match(instructions, /return one unambiguous disposition for each applicable qualifier/i);
+  assert.match(instructions, /when parsed rows are unavailable, cite approved source evidence/i);
   assert.match(instructions, /restrictedTermDecisions/);
-  assert.match(instructions, /AI Evidence Check.*does not require separate human approval/i);
+  assert.match(instructions, /AI Evidence Check terms, no separate human approval is required/i);
   assert.match(instructions, /evidenceVerified=true/i);
   assert.doesNotMatch(instructions, /authorizesRestrictedTerms/);
-  assert.match(instructions, /only for configured terms actually used in generatedTitle/i);
+  assert.match(instructions, /only for configured terms actually used in the title assembled from titleSegments/i);
   assert.doesNotMatch(instructions, /Return exactly one restrictedTermDecisions entry for every term/i);
-  assert.match(instructions, /Do not request review solely for an omitted optional detail/i);
+  assert.match(instructions, /Unsupported category details are optional and their omission alone is not Needs Review/i);
   assert.match(instructions, /existing title is evidence to assess, not an automatic override/i);
   assert.match(instructions, /titleSegments/);
-  assert.match(instructions, /runtime assembles generatedTitle from titleSegments in the configured order/i);
-  assert.match(instructions, /one titleSegments entry for every required segment/i);
+  assert.match(instructions, /runtime assembles segments in configured order/i);
+  assert.match(instructions, /return every required segment/i);
   assert.match(instructions, /ruleSelfAudit/);
+  assert.match(instructions, /finalDisposition/);
+  assert.doesNotMatch(instructions, /titleReviewStatus/);
 });
 
 test('exposes donor notes as optional material-detail evidence without making them mandatory', () => {

@@ -32,7 +32,47 @@ test('groups runs by America/New_York business day and orders main before dynami
 
   assert.deepEqual(catalog.map(day => day.date), ['2026-09-15', '2026-09-14']);
   assert.deepEqual(catalog[0].runs.map(item => item.runId), ['main-1', 'retry-1', 'retry-2']);
-  assert.deepEqual(catalog[0].runs.map(item => item.label), ['Main Run', 'Retry 1', 'Retry 2']);
+  assert.deepEqual(catalog[0].runs.map(item => item.label), ['Main Run 1', 'Retry 1', 'Retry 2']);
+});
+
+test('includes and uniquely selects every same-day main and retry run', () => {
+  const records = [
+    run('retry-4', 'Retry 4', '2026-09-15T12:00:00.000Z'),
+    run('main-3', 'MANUAL', '2026-09-15T07:00:00.000Z'),
+    run('retry-2', 'Retry 2', '2026-09-15T10:00:00.000Z'),
+    run('main-1', 'MANUAL', '2026-09-15T05:00:00.000Z'),
+    run('retry-1', 'Retry 1', '2026-09-15T09:00:00.000Z'),
+    run('main-4', 'MANUAL', '2026-09-15T08:00:00.000Z'),
+    run('retry-3', 'Retry 3', '2026-09-15T11:00:00.000Z'),
+    run('main-2', 'MANUAL', '2026-09-15T06:00:00.000Z')
+  ];
+
+  const catalog = buildRunDayCatalog(records, 'America/New_York');
+
+  assert.deepEqual(catalog[0].runs.map(item => item.label), [
+    'Main Run 1', 'Main Run 2', 'Main Run 3', 'Main Run 4',
+    'Retry 1', 'Retry 2', 'Retry 3', 'Retry 4'
+  ]);
+  assert.equal(selectOverviewRun(catalog).runId, 'main-4');
+  for (const generatedRun of catalog[0].runs) {
+    assert.equal(selectOverviewRun(catalog, generatedRun.recordId).runId, generatedRun.runId);
+  }
+});
+
+test('assigns missing and duplicate retry numbers to the next available number', () => {
+  const catalog = buildRunDayCatalog([
+    run('retry-missing', 'Retry', '2026-09-15T05:00:00.000Z'),
+    run('retry-explicit-1', 'Retry 1', '2026-09-15T06:00:00.000Z'),
+    run('retry-duplicate-1', 'Retry 1', '2026-09-15T07:00:00.000Z'),
+    run('retry-explicit-4', 'Retry 4', '2026-09-15T08:00:00.000Z')
+  ], 'America/New_York');
+
+  assert.deepEqual(catalog[0].runs.map(item => item.label), [
+    'Retry 2', 'Retry 1', 'Retry 3', 'Retry 4'
+  ]);
+  assert.deepEqual(catalog[0].runs.map(item => item.runId), [
+    'retry-missing', 'retry-explicit-1', 'retry-duplicate-1', 'retry-explicit-4'
+  ]);
 });
 
 test('keeps only the latest 30 run-days', () => {

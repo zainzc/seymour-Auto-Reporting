@@ -10,7 +10,7 @@ const PREFIX_FAMILIES = Object.freeze({
 
 function familyFromPartIdentity(value) {
   const text = normalizeText(value);
-  if (/\b(?:transmissions?|transaxles?)\b/i.test(text)) return 'transmission';
+  if (/^(?:(?:automatic|manual)\s+)?(?:transmission|transaxle)(?:\s+assembly)?$/i.test(text)) return 'transmission';
   return null;
 }
 
@@ -24,9 +24,7 @@ function classifyTitleOptimizationListing({ listingResolution = {}, context = {}
 
   for (const [type, value] of [
     ['resolved-category-part', context.categoryPart],
-    ['item-specific-part', context.itemSpecificPart],
-    ['existing-title', listingResolution?.normalized?.fields?.existingTitle?.value ||
-      listingResolution?.resolved?.fields?.title?.resolvedValue]
+    ['item-specific-part', context.itemSpecificPart]
   ]) {
     const family = familyFromPartIdentity(value);
     if (family) sources.push({ type, value: normalizeText(value), family });

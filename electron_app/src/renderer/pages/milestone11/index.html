@@ -2372,7 +2372,7 @@
   function selectQuickBooksRunDay(date) {
     const day = (quickBooksOverviewPayload?.overview?.runDays || []).find(item => item.date === date);
     if (!day?.runs?.length) return;
-    const run = day.runs.find(item => !item.isRetry) || [...day.runs].sort((a, b) => Date.parse(b.startedAt || '') - Date.parse(a.startedAt || ''))[0];
+    const run = day.runs.filter(item => !item.isRetry).sort((a, b) => Date.parse(b.startedAt || '') - Date.parse(a.startedAt || ''))[0] || [...day.runs].sort((a, b) => Date.parse(b.startedAt || '') - Date.parse(a.startedAt || ''))[0];
     loadQuickBooksOverview(run.recordId);
   }
 

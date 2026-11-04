@@ -198,6 +198,23 @@ test('delivery creation uses dropdown option IDs with whitespace and case normal
   }
 });
 
+test('PRP work orders participate in delivery automation and use the existing dropdown option', async () => {
+  const { sync, created } = loadDeliverySync([], [shipViaDropdown()]);
+
+  await sync({
+    clickupToken: 'test',
+    mainClickupListId: 'main',
+    deliveryClickupListId: 'delivery',
+    latestRows: [{ ...row('448286'), 'Ship Via': ' prp ' }]
+  });
+
+  assert.equal(created.length, 1);
+  assert.equal(
+    created[0].custom_fields.find(field => field.id === 'ship-field').value,
+    'option-PRP'
+  );
+});
+
 test('existing delivery task updates dropdown by option ID', async () => {
   const existing = task('existing', '448286');
   existing.custom_fields = [{ ...shipViaDropdown(), value: 'option-CDC' }];

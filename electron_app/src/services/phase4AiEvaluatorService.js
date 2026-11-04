@@ -149,8 +149,14 @@ const PHASE74_TITLE_RESPONSE_FORMAT = Object.freeze({
   }
 });
 
-function phase74TitleResponseFormat() {
-  return JSON.parse(JSON.stringify(PHASE74_TITLE_RESPONSE_FORMAT));
+function phase74TitleResponseFormat({ titleSegmentsAreCanonical = false } = {}) {
+  const responseFormat = JSON.parse(JSON.stringify(PHASE74_TITLE_RESPONSE_FORMAT));
+  if (titleSegmentsAreCanonical) {
+    responseFormat.json_schema.schema.required = responseFormat.json_schema.schema.required
+      .filter(key => key !== 'generatedTitle');
+    delete responseFormat.json_schema.schema.properties.generatedTitle;
+  }
+  return responseFormat;
 }
 
 const { EVIDENCE_POLICY } = require('./titleOptimizationEvidencePolicy');
@@ -1353,6 +1359,7 @@ class Phase4AiEvaluatorService {
         'reviewReason',
         'titleReviewNotes',
         'reviewNotes',
+        'titleAction',
         'categoryPriorityDetails'
       ].includes(key)
     );
@@ -1555,7 +1562,7 @@ class Phase4AiEvaluatorService {
     const requestBody = {
       model: this.model,
       temperature: 0,
-      response_format: phase74TitleResponseFormat(),
+      response_format: phase74TitleResponseFormat({ titleSegmentsAreCanonical: true }),
       messages: [
         { role: 'system', content: systemMessage },
         { role: 'user', content: JSON.stringify(promptArtifact.userPayload || {}) }
@@ -1564,40 +1571,124 @@ class Phase4AiEvaluatorService {
     const configuredDetails = [...new Set((promptArtifact.userPayload?.titlePolicy?.categoryRules || [])
       .flatMap(rule => rule.priorityDetails || []).map(item => normalizeText(item.detail)).filter(Boolean))];
     const runtimeSchema = requestBody.response_format.json_schema.schema;
+    runtimeSchema.required = runtimeSchema.required.filter(key => key !== 'titleReviewStatus');
+    delete runtimeSchema.properties.titleReviewStatus;
+    const listingEvidence = promptArtifact.userPayload?.resolvedListing || {};
+    const suppliedEvidenceIds = new Set((listingEvidence.categoryPriorityEvidenceSources || [])
+      .map(item => normalizeText(item?.id)).filter(Boolean));
+    for (const candidate of listingEvidence.titleFitmentCandidates?.eligibleCandidates || []) {
+      const candidateId = normalizeText(candidate?.id);
+      if (candidateId) suppliedEvidenceIds.add(candidateId);
+      for (const row of candidate?.sourceRows || []) {
+        const rowId = normalizeText(row?.id);
+        if (rowId) suppliedEvidenceIds.add(rowId);
+      }
+    }
+    for (const item of promptArtifact.userPayload?.requiredDecisionCoverage?.explicitSideEvidence || []) {
+      const sideEvidenceId = normalizeText(item?.id);
+      if (sideEvidenceId) suppliedEvidenceIds.add(sideEvidenceId);
+    }
+    const evidenceIdEnum = [...suppliedEvidenceIds];
+    const evidenceItemSchema = evidenceIdEnum.length
+      ? { type: 'string', enum: evidenceIdEnum }
+      : { type: 'string', enum: ['__NO_SUPPLIED_EVIDENCE__'] };
+    runtimeSchema.required.push('finalDisposition', 'blockingIssues', 'calculatedTitle', 'calculatedCharacterCount');
+    runtimeSchema.properties.finalDisposition = { type: 'string', enum: ['COMPLETED', 'NEEDS_REVIEW'] };
+    runtimeSchema.properties.blockingIssues = {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        required: ['reasonCode', 'detail', 'evidenceIds'],
+        properties: {
+          reasonCode: { type: 'string' },
+          detail: { type: 'string' },
+          evidenceIds: { type: 'array', items: evidenceItemSchema }
+        }
+      }
+    };
+    runtimeSchema.properties.calculatedTitle = { type: 'string' };
+    runtimeSchema.properties.calculatedCharacterCount = { type: 'integer', minimum: 0, maximum: 1000 };
     runtimeSchema.required.push('vehicleDecision');
     runtimeSchema.properties.vehicleDecision = {
       type: 'object', additionalProperties: false,
-      required: ['resolved', 'make', 'model', 'yearRange', 'source', 'evidence', 'reason'],
+      required: ['resolved', 'make', 'model', 'yearRange', 'evidenceIds', 'source', 'evidence', 'reason'],
       properties: { resolved: { type: 'boolean' },
+        evidenceIds: { type: 'array', items: evidenceItemSchema },
         ...Object.fromEntries(['make', 'model', 'yearRange', 'source', 'evidence', 'reason'].map(key => [key, { type: ['string', 'null'] }])) }
     };
     runtimeSchema.required.push('sideDecision');
     runtimeSchema.properties.sideDecision = {
       type: 'object', additionalProperties: false,
-      required: ['side', 'placement', 'source', 'evidence'],
-      properties: Object.fromEntries(['side', 'placement', 'source', 'evidence'].map(key => [key, { type: ['string', 'null'] }]))
+      required: ['side', 'placement', 'evidenceIds', 'source', 'evidence', 'disposition', 'omissionReason'],
+      properties: {
+        evidenceIds: { type: 'array', items: evidenceItemSchema },
+        disposition: { type: 'string', enum: ['INCLUDED', 'SAFE_TO_OMIT', 'BLOCKING', 'NOT_APPLICABLE'] },
+        omissionReason: { type: 'string' },
+        ...Object.fromEntries(['side', 'placement', 'source', 'evidence'].map(key => [key, { type: ['string', 'null'] }]))
+      }
+    };
+    const fitmentEvidenceIds = [...new Set((listingEvidence.titleFitmentCandidates?.eligibleCandidates || [])
+      .flatMap(candidate => candidate?.sourceRows?.length ? candidate.sourceRows : [candidate])
+      .map(row => normalizeText(row?.id)).filter(Boolean))];
+    const fitmentEvidenceItemSchema = fitmentEvidenceIds.length
+      ? { type: 'string', enum: fitmentEvidenceIds }
+      : { type: 'string', enum: ['__NO_FITMENT_ROWS__'] };
+    runtimeSchema.required.push('decisionCoverage');
+    runtimeSchema.properties.decisionCoverage = {
+      type: 'object', additionalProperties: false,
+      required: ['sideEvidenceAssessed', 'fitmentEvidenceIdsAssessed', 'productIdentityDecision',
+        'productIdentityEvidenceIds', 'productIdentityReason'],
+      properties: {
+        sideEvidenceAssessed: { type: 'boolean' },
+        fitmentEvidenceIdsAssessed: { type: 'array', items: fitmentEvidenceItemSchema },
+        productIdentityDecision: { type: 'string', enum: ['SUPPORTS_EXISTING', 'UPGRADE', 'BLOCKING'] },
+        productIdentityEvidenceIds: { type: 'array', items: evidenceItemSchema },
+        productIdentityReason: { type: 'string' }
+      }
+    };
+    runtimeSchema.required.push('fitmentRowAssessments');
+    runtimeSchema.properties.fitmentRowAssessments = {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        required: ['rowId', 'appliesToAdvertisedTitle', 'allExplicitQualifiersAssessed', 'qualifierDetails'],
+        properties: {
+          rowId: fitmentEvidenceItemSchema,
+          appliesToAdvertisedTitle: { type: 'boolean' },
+          allExplicitQualifiersAssessed: { type: 'boolean' },
+          qualifierDetails: { type: 'array', items: { type: 'string' } }
+        }
+      }
     };
     runtimeSchema.required.push(
+      'titleAction',
       'materialRestrictions',
       'restrictedTermDecisions',
       'titleSegments',
       'ruleSelfAudit'
     );
+    runtimeSchema.properties.titleAction = {
+      type: 'string', enum: ['RETAIN_EXISTING', 'REWRITE']
+    };
     runtimeSchema.properties.materialRestrictions = {
       type: 'array',
       items: {
         type: 'object', additionalProperties: false,
-        required: ['detail', 'appliesTo', 'sourceRowIds', 'evidence', 'material', 'titleTreatment', 'omissionReason'],
+        required: ['detail', 'appliesTo', 'evidenceIds', 'evidence', 'appliesToAdvertisedTitle',
+          'buyerSelectionImpact', 'titleSegmentKeys', 'titleRepresentation', 'disposition', 'omissionReason'],
         properties: {
           detail: { type: 'string' },
           appliesTo: { type: ['string', 'null'] },
-          sourceRowIds: { type: 'array', items: { type: 'string' } },
+          evidenceIds: { type: 'array', items: evidenceItemSchema },
           evidence: { type: ['string', 'null'] },
-          material: { type: 'boolean' },
+          appliesToAdvertisedTitle: { type: 'boolean' },
+          buyerSelectionImpact: { type: 'string', enum: ['CHANGES_SELECTION', 'NO_CHANGE', 'UNKNOWN'] },
+          titleSegmentKeys: { type: 'array', items: { type: 'string' } },
+          titleRepresentation: { type: 'string' },
           omissionReason: { type: 'string' },
-          titleTreatment: {
+          disposition: {
             type: 'string',
-            enum: ['included', 'not-applicable-to-selected-application', 'omitted-safe', 'needs-review']
+            enum: ['INCLUDED', 'SAFE_TO_OMIT', 'BLOCKING', 'NOT_APPLICABLE']
           }
         }
       }
@@ -1620,10 +1711,15 @@ class Phase4AiEvaluatorService {
       type: 'array',
       items: {
         type: 'object', additionalProperties: false,
-        required: ['key', 'value'],
+        required: ['key', 'value', 'selection', 'evidenceVerified', 'evidenceIds', 'removable', 'retentionPriority'],
         properties: {
           key: { type: 'string' },
-          value: { type: 'string' }
+          value: { type: 'string' },
+          selection: { type: 'string', enum: ['REQUIRED', 'OPTIONAL_SELECTED', 'OPTIONAL_OMITTED'] },
+          evidenceVerified: { type: 'boolean' },
+          evidenceIds: { type: 'array', items: evidenceItemSchema },
+          removable: { type: 'boolean' },
+          retentionPriority: { type: 'integer', minimum: 0, maximum: 100 }
         }
       }
     };
@@ -1639,6 +1735,10 @@ class Phase4AiEvaluatorService {
     };
     if (configuredDetails.length) {
       requestBody.response_format.json_schema.schema.properties.categoryPriorityDetails.items.properties.detail.enum = configuredDetails;
+    }
+    if (evidenceIdEnum.length) {
+      runtimeSchema.properties.categoryPriorityDetails.items.properties.source.enum = [null, ...evidenceIdEnum];
+      runtimeSchema.properties.restrictedTermDecisions.items.properties.source.enum = [null, ...evidenceIdEnum];
     }
 
     const shouldUsePromptCache = this.promptCacheEnabled && this.promptCacheKey;
@@ -1682,9 +1782,159 @@ class Phase4AiEvaluatorService {
     const parsed = extractJsonObject(content) || {};
     const generatedTitle = readParsedText(parsed, ['generatedTitle', 'title', 'optimizedTitle']);
     const generatedDescription = readParsedText(parsed, ['generatedDescription', 'description', 'aiDescription']);
-    const titleReviewStatus = readParsedText(parsed, ['titleReviewStatus', 'reviewStatus']);
+    const declaredFinalDisposition = readParsedText(parsed, ['finalDisposition']);
     const titleReviewReason = readParsedText(parsed, ['titleReviewReason', 'reviewReason']);
     const titleReviewNotes = readParsedText(parsed, ['titleReviewNotes', 'reviewNotes']);
+    const blockingIssues = Array.isArray(parsed.blockingIssues) ? parsed.blockingIssues.map(item => ({
+      reasonCode: normalizeText(item?.reasonCode),
+      detail: normalizeText(item?.detail),
+      evidenceIds: normalizeTextArray(item?.evidenceIds)
+    })) : [];
+    const decisionDiagnostics = [];
+    for (const restriction of parsed.materialRestrictions || []) {
+      if (normalizeText(restriction?.disposition) !== 'BLOCKING') continue;
+      const detail = normalizeText(restriction?.detail);
+      const alreadyRepresented = blockingIssues.some(issue => normalizeText(issue.detail) === detail);
+      if (!alreadyRepresented) blockingIssues.push({
+        reasonCode: 'BLOCKING_QUALIFIER', detail, evidenceIds: normalizeTextArray(restriction?.evidenceIds)
+      });
+    }
+    for (const restriction of parsed.materialRestrictions || []) {
+      if (normalizeText(restriction?.disposition) !== 'SAFE_TO_OMIT' ||
+          normalizeText(restriction?.buyerSelectionImpact) === 'NO_CHANGE') continue;
+      const detail = normalizeText(restriction?.detail);
+      if (!blockingIssues.some(issue => issue.reasonCode === 'UNSAFE_QUALIFIER_OMISSION' &&
+          normalizeText(issue.detail) === detail)) {
+        decisionDiagnostics.push({
+          reasonCode: 'UNSAFE_QUALIFIER_OMISSION',
+          detail: detail || 'A buyer-selection qualifier was omitted without establishing that omission is safe.',
+          evidenceIds: normalizeTextArray(restriction?.evidenceIds)
+        });
+      }
+    }
+    for (const restriction of parsed.materialRestrictions || []) {
+      const disposition = normalizeText(restriction?.disposition);
+      const applies = restriction?.appliesToAdvertisedTitle === true;
+      const detail = normalizeText(restriction?.detail);
+      if (!applies && disposition !== 'NOT_APPLICABLE') {
+        decisionDiagnostics.push({
+          reasonCode: 'QUALIFIER_APPLICABILITY_CONTRADICTION',
+          detail: detail || 'A qualifier outside the advertised title was not marked NOT_APPLICABLE.',
+          evidenceIds: normalizeTextArray(restriction?.evidenceIds)
+        });
+        continue;
+      }
+      if (applies && disposition === 'NOT_APPLICABLE') {
+        decisionDiagnostics.push({
+          reasonCode: 'QUALIFIER_APPLICABILITY_CONTRADICTION',
+          detail: detail || 'A qualifier belonging to the advertised title was marked NOT_APPLICABLE.',
+          evidenceIds: normalizeTextArray(restriction?.evidenceIds)
+        });
+        continue;
+      }
+      if (!applies || disposition !== 'INCLUDED') continue;
+      const segmentKeys = normalizeTextArray(restriction?.titleSegmentKeys);
+      const representation = normalizeText(restriction?.titleRepresentation);
+      const segmentValues = (parsed?.titleSegments || [])
+        .filter(segment => segmentKeys.includes(normalizeText(segment?.key)))
+        .map(segment => normalizeText(segment?.value)).filter(Boolean).join(' ');
+      if (!segmentKeys.length || !representation ||
+          !segmentValues.toLocaleLowerCase('en-US').includes(representation.toLocaleLowerCase('en-US'))) {
+        decisionDiagnostics.push({
+          reasonCode: 'MISSING_QUALIFIER_TITLE_REPRESENTATION',
+          detail: detail || 'An included qualifier is not represented in its cited title segment.',
+          evidenceIds: normalizeTextArray(restriction?.evidenceIds)
+        });
+      }
+    }
+    if (normalizeText(parsed?.sideDecision?.disposition) === 'BLOCKING' &&
+        !blockingIssues.some(issue => issue.reasonCode === 'BLOCKING_SIDE')) {
+      blockingIssues.push({
+        reasonCode: 'BLOCKING_SIDE',
+        detail: normalizeText(parsed?.sideDecision?.omissionReason) || 'Side evidence could not be resolved safely.',
+        evidenceIds: normalizeTextArray(parsed?.sideDecision?.evidenceIds)
+      });
+    }
+    if (declaredFinalDisposition === 'NEEDS_REVIEW' && !blockingIssues.length) {
+      blockingIssues.push({
+        reasonCode: 'AI_DECLARED_REVIEW',
+        detail: titleReviewReason || titleReviewNotes || 'AI identified an unresolved title issue.',
+        evidenceIds: []
+      });
+    }
+    if (parsed?.vehicleDecision?.resolved === false) {
+      blockingIssues.push({
+        reasonCode: 'UNRESOLVED_VEHICLE_IDENTITY',
+        detail: normalizeText(parsed?.vehicleDecision?.reason) || 'Vehicle identity could not be resolved.',
+        evidenceIds: normalizeTextArray(parsed?.vehicleDecision?.evidenceIds)
+      });
+    }
+    const coverage = parsed?.decisionCoverage;
+    if (coverage && typeof coverage === 'object') {
+      const eligibleCandidates = listingEvidence.titleFitmentCandidates?.eligibleCandidates || [];
+      const rowsByApplicationId = new Map(eligibleCandidates.map(candidate => [
+        normalizeText(candidate?.id),
+        (candidate?.sourceRows?.length ? candidate.sourceRows : [candidate])
+          .map(row => normalizeText(row?.id)).filter(Boolean)
+      ]));
+      const expectedSelectedFitmentIds = [...new Set(normalizeTextArray(parsed?.vehicleDecision?.evidenceIds)
+        .flatMap(id => rowsByApplicationId.get(id) || (fitmentEvidenceIds.includes(id) ? [id] : [])))];
+      const assessedFitmentIds = new Set(normalizeTextArray(coverage.fitmentEvidenceIdsAssessed));
+      const missingFitmentIds = expectedSelectedFitmentIds.filter(id => !assessedFitmentIds.has(id));
+      const rowAssessments = new Map((parsed?.fitmentRowAssessments || [])
+        .map(item => [normalizeText(item?.rowId), item]).filter(([id]) => id));
+      const incompleteRowAssessments = expectedSelectedFitmentIds.filter(id => {
+        const assessment = rowAssessments.get(id);
+        return !assessment || assessment.allExplicitQualifiersAssessed !== true;
+      });
+      const expectedSideEvidenceIds = (promptArtifact?.userPayload?.requiredDecisionCoverage?.explicitSideEvidence || [])
+        .map(item => normalizeText(item?.id)).filter(Boolean);
+      const assessedSideEvidenceIds = new Set(normalizeTextArray(parsed?.sideDecision?.evidenceIds));
+      const missingSideEvidenceIds = expectedSideEvidenceIds.filter(id => !assessedSideEvidenceIds.has(id));
+      if ((expectedSideEvidenceIds.length && coverage.sideEvidenceAssessed !== true) ||
+          missingSideEvidenceIds.length || missingFitmentIds.length) {
+        const missingIds = [...missingSideEvidenceIds, ...missingFitmentIds];
+        decisionDiagnostics.push({
+          reasonCode: 'INCOMPLETE_DECISION_COVERAGE',
+          detail: missingSideEvidenceIds.length
+            ? `Explicit side evidence was not assessed: ${missingSideEvidenceIds.join(', ')}.`
+            : missingFitmentIds.length
+            ? `Selected fitment evidence was not assessed: ${missingFitmentIds.join(', ')}.`
+            : 'Explicit side evidence was not assessed.',
+          evidenceIds: missingIds
+        });
+      }
+      if (incompleteRowAssessments.length) {
+        decisionDiagnostics.push({
+          reasonCode: 'INCOMPLETE_FITMENT_ROW_ASSESSMENT',
+          detail: `Selected fitment rows lack complete qualifier assessment: ${incompleteRowAssessments.join(', ')}.`,
+          evidenceIds: incompleteRowAssessments
+        });
+      }
+      const identityDecision = normalizeText(coverage.productIdentityDecision);
+      const identityEvidenceIds = normalizeTextArray(coverage.productIdentityEvidenceIds);
+      if (identityDecision === 'BLOCKING') {
+        blockingIssues.push({
+          reasonCode: 'BLOCKING_PRODUCT_IDENTITY',
+          detail: normalizeText(coverage.productIdentityReason) || 'Product identity could not be resolved.',
+          evidenceIds: identityEvidenceIds
+        });
+      } else if (!identityEvidenceIds.length) {
+        decisionDiagnostics.push({
+          reasonCode: 'UNGROUNDED_PRODUCT_IDENTITY',
+          detail: 'The product identity decision did not cite supplied evidence.',
+          evidenceIds: []
+        });
+      } else if (identityDecision === 'UPGRADE' && normalizeText(parsed?.titleAction) === 'RETAIN_EXISTING') {
+        decisionDiagnostics.push({
+          reasonCode: 'UNAPPLIED_PRODUCT_IDENTITY_UPGRADE',
+          detail: 'Stronger product identity evidence requires rewriting the existing title.',
+          evidenceIds: identityEvidenceIds
+        });
+      }
+    }
+    const finalDisposition = blockingIssues.length ? 'NEEDS_REVIEW' : 'COMPLETED';
+    const titleReviewStatus = finalDisposition === 'NEEDS_REVIEW' ? 'Needs Review' : 'Completed';
     const recognizedKeys = Object.keys(parsed).filter(key =>
       [
         'generatedTitle',
@@ -1695,12 +1945,15 @@ class Phase4AiEvaluatorService {
         'aiDescription',
         'shortDescription',
         'reasoningSummary',
-        'titleReviewStatus',
-        'reviewStatus',
+        'finalDisposition',
+        'blockingIssues',
+        'calculatedTitle',
+        'calculatedCharacterCount',
         'titleReviewReason',
         'reviewReason',
         'titleReviewNotes',
         'reviewNotes',
+        'titleAction',
         'categoryPriorityDetails',
         'materialRestrictions',
         'restrictedTermDecisions',
@@ -1714,23 +1967,57 @@ class Phase4AiEvaluatorService {
       shortDescription: normalizeText(parsed.shortDescription),
       reasoningSummary: normalizeText(parsed.reasoningSummary),
       titleReviewStatus,
+      finalDisposition,
+      declaredFinalDisposition,
+      blockingIssues,
+      decisionDiagnostics,
+      calculatedTitle: normalizeText(parsed.calculatedTitle),
+      calculatedCharacterCount: Number.isInteger(parsed.calculatedCharacterCount)
+        ? parsed.calculatedCharacterCount : 0,
       titleReviewReason,
       titleReviewNotes,
+      titleAction: normalizeText(parsed.titleAction),
       categoryPriorityDetails: Array.isArray(parsed.categoryPriorityDetails) ? parsed.categoryPriorityDetails.map(item => ({
         detail: normalizeText(item?.detail),
         verified: item?.verified === true,
         source: item?.source == null ? null : normalizeText(item.source),
         evidence: item?.evidence == null ? null : normalizeText(item.evidence)
       })) : [],
-      sideDecision: parsed.sideDecision && typeof parsed.sideDecision === 'object' ? parsed.sideDecision : null,
-      vehicleDecision: parsed.vehicleDecision && typeof parsed.vehicleDecision === 'object' ? parsed.vehicleDecision : null,
+      sideDecision: parsed.sideDecision && typeof parsed.sideDecision === 'object' ? {
+        ...parsed.sideDecision,
+        disposition: normalizeText(parsed.sideDecision.disposition),
+        omissionReason: normalizeText(parsed.sideDecision.omissionReason),
+        evidenceIds: normalizeTextArray(parsed.sideDecision.evidenceIds),
+        source: normalizeTextArray(parsed.sideDecision.evidenceIds).join('; ') || null
+      } : null,
+      decisionCoverage: parsed.decisionCoverage && typeof parsed.decisionCoverage === 'object' ? {
+        sideEvidenceAssessed: parsed.decisionCoverage.sideEvidenceAssessed === true,
+        fitmentEvidenceIdsAssessed: normalizeTextArray(parsed.decisionCoverage.fitmentEvidenceIdsAssessed),
+        productIdentityDecision: normalizeText(parsed.decisionCoverage.productIdentityDecision),
+        productIdentityEvidenceIds: normalizeTextArray(parsed.decisionCoverage.productIdentityEvidenceIds),
+        productIdentityReason: normalizeText(parsed.decisionCoverage.productIdentityReason)
+      } : null,
+      fitmentRowAssessments: Array.isArray(parsed.fitmentRowAssessments) ? parsed.fitmentRowAssessments.map(item => ({
+        rowId: normalizeText(item?.rowId),
+        appliesToAdvertisedTitle: item?.appliesToAdvertisedTitle === true,
+        allExplicitQualifiersAssessed: item?.allExplicitQualifiersAssessed === true,
+        qualifierDetails: normalizeTextArray(item?.qualifierDetails)
+      })) : [],
+      vehicleDecision: parsed.vehicleDecision && typeof parsed.vehicleDecision === 'object' ? {
+        ...parsed.vehicleDecision,
+        evidenceIds: normalizeTextArray(parsed.vehicleDecision.evidenceIds),
+        source: normalizeTextArray(parsed.vehicleDecision.evidenceIds).join('; ') || null
+      } : null,
       materialRestrictions: Array.isArray(parsed.materialRestrictions) ? parsed.materialRestrictions.map(item => ({
         detail: normalizeText(item?.detail),
         appliesTo: item?.appliesTo == null ? null : normalizeText(item.appliesTo),
-        sourceRowIds: normalizeTextArray(item?.sourceRowIds),
+        evidenceIds: normalizeTextArray(item?.evidenceIds),
         evidence: item?.evidence == null ? null : normalizeText(item.evidence),
-        material: item?.material === true,
-        titleTreatment: normalizeText(item?.titleTreatment),
+        appliesToAdvertisedTitle: item?.appliesToAdvertisedTitle === true,
+        buyerSelectionImpact: normalizeText(item?.buyerSelectionImpact),
+        titleSegmentKeys: normalizeTextArray(item?.titleSegmentKeys),
+        titleRepresentation: normalizeText(item?.titleRepresentation),
+        disposition: normalizeText(item?.disposition),
         omissionReason: normalizeText(item?.omissionReason)
       })) : [],
       restrictedTermDecisions: Array.isArray(parsed.restrictedTermDecisions) ? parsed.restrictedTermDecisions.map(item => ({
@@ -1742,7 +2029,12 @@ class Phase4AiEvaluatorService {
       })) : [],
       titleSegments: Array.isArray(parsed.titleSegments) ? parsed.titleSegments.map(item => ({
         key: normalizeText(item?.key),
-        value: normalizeText(item?.value)
+        value: normalizeText(item?.value),
+        selection: normalizeText(item?.selection),
+        evidenceVerified: item?.evidenceVerified === true,
+        evidenceIds: normalizeTextArray(item?.evidenceIds),
+        removable: item?.removable === true,
+        retentionPriority: Number.isInteger(item?.retentionPriority) ? item.retentionPriority : 0
       })) : [],
       ruleSelfAudit: parsed.ruleSelfAudit && typeof parsed.ruleSelfAudit === 'object' ? {
         structureFollowed: parsed.ruleSelfAudit.structureFollowed === true,

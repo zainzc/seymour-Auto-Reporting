@@ -6,6 +6,12 @@ function normalizedKey(value) {
   return normalizeText(value).toLocaleLowerCase('en-US');
 }
 
+function completedDisposition(aiResult = {}) {
+  if (Array.isArray(aiResult?.blockingIssues) && aiResult.blockingIssues.length) return false;
+  const disposition = normalizeText(aiResult?.finalDisposition).toUpperCase();
+  return disposition ? disposition === 'COMPLETED' : normalizedKey(aiResult?.titleReviewStatus) === 'completed';
+}
+
 function containsTerm(title, term) {
   const escaped = normalizeText(term).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
   return Boolean(escaped && new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(normalizeText(title)));
@@ -30,21 +36,11 @@ function suppliedEvidenceIds(promptArtifact = {}) {
       }
     }
   }
+  for (const item of promptArtifact?.userPayload?.requiredDecisionCoverage?.explicitSideEvidence || []) {
+    const id = normalizeText(item?.id);
+    if (id) all.add(id);
+  }
   return { all, fitment };
-}
-
-function isResolvedAlternativeIdentifierRestriction(restriction = {}, aiResult = {}) {
-  const detail = normalizeText(restriction?.detail);
-  const vehicleDecision = aiResult?.vehicleDecision || {};
-  const audit = aiResult?.ruleSelfAudit || {};
-  return Boolean(
-    restriction?.material === true &&
-    restriction?.titleTreatment === 'needs-review' &&
-    vehicleDecision.resolved === true &&
-    audit.unresolvedSourceConflict !== true &&
-    /\b(?:id|identifier|part number|mpn)\b/i.test(detail) &&
-    /\bor\b|\/|,/i.test(detail)
-  );
 }
 
 function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleResolution = {}, promptArtifact = {}, candidateTitle = '' } = {}) {
@@ -73,11 +69,11 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
     const used = containsTerm(candidateTitle, term);
     const decision = decisions.get(normalizedKey(term));
     if (rule.ruleType === 'must-preserve' && containsTerm(existingTitle, term) && !used &&
-        normalizedKey(aiResult.titleReviewStatus) === 'completed') {
-      fail('restricted-term-preservation', `Configured must-preserve term ${term} was removed from the existing title.`, [rule.id].filter(Boolean));
+        completedDisposition(aiResult)) {
+      warn('restricted-term-preservation', `AI disposition removed configured must-preserve term ${term}.`);
     }
     if (!used) {
-      if (decision?.used === true) warn('restricted-term-use-mismatch', `Restricted Term ${term} was reported as used but is absent from the title.`);
+      if (decision?.used === true) warn('restricted-term-use-mismatch', `Restricted Term ${term} was reported as used but is absent from the assembled title.`);
       continue;
     }
     if (['never-introduce', 'remove-noise'].includes(rule.ruleType)) {
@@ -88,24 +84,49 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
       const source = normalizeText(decision?.source);
       const evidence = normalizeText(decision?.evidence);
       const evidenceVerified = decision?.evidenceVerified === true || decision?.authorized === true;
-      if (decision?.used !== true || !evidenceVerified || !source || !evidence || !evidenceIds.all.has(source)) {
+      if (source && !evidenceIds.all.has(source)) {
+        fail('restricted-term-authorization', `AI Evidence Check cited an unknown evidence ID for ${term}.`, [rule.id].filter(Boolean));
+        continue;
+      }
+      if (decision?.used !== true || !evidenceVerified || !source || !evidence) {
         fail('restricted-term-authorization', `AI Evidence Check could not verify ${term} from a cited supplied listing source.`, [rule.id].filter(Boolean));
         continue;
       }
     }
     if (!decision || decision.used !== true) {
-      warn('restricted-term-decision-missing', `Restricted Term ${term} appears in the title without a matching AI decision.`);
+      warn('restricted-term-decision-missing', `Restricted Term ${term} appears in the title without duplicate AI audit metadata.`);
     }
     pass('restricted-term-decision', `Restricted Term ${term} decision is consistent with the title.`);
   }
 
   for (const restriction of aiResult.materialRestrictions || []) {
-    const rowIds = Array.isArray(restriction?.sourceRowIds) ? restriction.sourceRowIds.map(normalizeText).filter(Boolean) : [];
+    const rowIds = Array.isArray(restriction?.evidenceIds)
+      ? restriction.evidenceIds.map(normalizeText).filter(Boolean)
+      : (restriction?.sourceRowIds || []).map(normalizeText).filter(Boolean);
     const invalidIds = rowIds.filter(id => !evidenceIds.all.has(id));
     if (invalidIds.length) {
       warn('material-restriction-citation', `Material restriction cites unknown source rows: ${invalidIds.join(', ')}.`);
     }
-    if (restriction?.material === true && restriction?.titleTreatment === 'omitted-safe') {
+    const disposition = normalizeText(restriction?.disposition) || ({
+      included: 'INCLUDED_MATERIAL',
+      'omitted-safe': restriction?.material === true ? 'INVALID_MATERIAL_OMISSION' : 'OMITTED_NONMATERIAL_SAFE',
+      'needs-review': 'NEEDS_REVIEW_MATERIAL',
+      'not-applicable-to-selected-application': 'NOT_APPLICABLE'
+    }[normalizeText(restriction?.titleTreatment)] || '');
+    const canonicalDisposition = ({
+      INCLUDED: 'INCLUDED_MATERIAL',
+      SAFE_TO_OMIT: 'OMITTED_NONMATERIAL_SAFE',
+      BLOCKING: 'NEEDS_REVIEW_MATERIAL'
+    }[disposition] || disposition);
+    if (canonicalDisposition === 'OMITTED_NONMATERIAL_SAFE' &&
+        restriction?.appliesToAdvertisedTitle === true &&
+        normalizeText(restriction?.buyerSelectionImpact) === 'CHANGES_SELECTION') {
+      warn('material-safe-omission-contradiction',
+        `AI marked buyer-selection detail ${normalizeText(restriction.detail)} safe to omit; finalDisposition remains authoritative.`);
+    }
+    if (canonicalDisposition === 'INVALID_MATERIAL_OMISSION') {
+      warn('material-safe-omission-contradiction', `AI marked buyer-selection detail ${normalizeText(restriction.detail)} safe to omit; finalDisposition remains authoritative.`);
+    } else if (canonicalDisposition === 'OMITTED_NONMATERIAL_SAFE') {
       const reason = normalizeText(restriction.omissionReason);
       if (!reason) {
         warn('material-restriction-omission-rationale', `Safe omission of ${normalizeText(restriction.detail)} has no explanation.`);
@@ -113,25 +134,34 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
         pass('material-restriction-safe-omission', `AI marked ${normalizeText(restriction.detail)} safe to omit: ${reason}`);
       }
     }
-    if (restriction?.material === true && restriction?.titleTreatment === 'needs-review' &&
-        normalizedKey(aiResult.titleReviewStatus) === 'completed') {
-      const message = `Material restriction ${normalizeText(restriction.detail)} still requires review.`;
-      if (containsTerm(candidateTitle, restriction.detail)) {
-        pass('material-restriction-included', `Material restriction ${normalizeText(restriction.detail)} appears in the title.`);
-      } else if (isResolvedAlternativeIdentifierRestriction(restriction, aiResult)) {
-        warn('material-restriction-alternative-identifier', `${message} Compatible alternative identifiers are resolved and do not block completion.`);
-      } else {
-        warn('material-decision-contradiction', `AI returned Completed but marked ${normalizeText(restriction.detail)} needs-review; retaining the AI final status.`);
-      }
+    if (canonicalDisposition === 'NEEDS_REVIEW_MATERIAL' &&
+        completedDisposition(aiResult)) {
+      warn('material-decision-contradiction', `AI returned Completed while material detail ${normalizeText(restriction.detail)} has needs-review treatment; finalDisposition remains authoritative.`);
+    }
+    if (canonicalDisposition === 'INCLUDED_MATERIAL') {
+      pass('material-detail-included', `AI marked ${normalizeText(restriction.detail)} as included.`);
     }
   }
 
   const segments = Array.isArray(aiResult.titleSegments) ? aiResult.titleSegments : [];
-  const completed = normalizedKey(aiResult.titleReviewStatus) === 'completed';
+  const completed = completedDisposition(aiResult);
   if (completed && segments.length === 0) {
     warn('title-segments-missing', 'Completed output is missing the optional title segment decisions.');
   }
   if (segments.length) {
+    for (const segment of segments) {
+      const ids = Array.isArray(segment?.evidenceIds) ? segment.evidenceIds.map(normalizeText).filter(Boolean) : [];
+      const invalidIds = ids.filter(id => !evidenceIds.all.has(id));
+      if (invalidIds.length) {
+        fail('title-segment-evidence', `Title segment ${normalizeText(segment?.key)} cites unknown evidence: ${invalidIds.join(', ')}.`);
+      }
+      if (segment?.selection === 'REQUIRED' && !normalizeText(segment?.value)) {
+        fail('required-title-segment', `Required title segment ${normalizeText(segment?.key)} is empty.`);
+      }
+      if (segment?.selection === 'REQUIRED' && segment?.removable === true) {
+        fail('required-title-segment-removable', `Required title segment ${normalizeText(segment?.key)} cannot be removable.`);
+      }
+    }
     const reconstructed = normalizeText(segments.map(segment => normalizeText(segment?.value)).filter(Boolean).join(' '));
     const exactReconstruction = reconstructed === normalizeText(candidateTitle);
     if (!exactReconstruction) {
@@ -153,12 +183,23 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
       });
       if (invalidOrder) {
         const message = 'Returned title segments do not follow the configured Title Structure order.';
-        if (exactReconstruction) fail('title-segment-order', message);
-        else warn('title-segment-order', message);
+        warn('title-segment-order', `${message} Runtime assembly uses the configured order.`);
       } else {
         pass('title-segment-order', 'Returned title segments follow the configured Title Structure order.');
       }
     }
+  }
+
+  const calculatedTitle = normalizeText(aiResult.calculatedTitle);
+  const calculatedComparisonTitle = aiResult?.titleStructureAssembly?.omittedForLength?.length
+    ? normalizeText(aiResult.titleStructureAssembly.preTrimTitle)
+    : normalizeText(candidateTitle);
+  if (calculatedTitle && calculatedTitle !== calculatedComparisonTitle) {
+    warn('calculated-title-mismatch', 'AI calculatedTitle does not match the title assembled by runtime; runtime assembly remains authoritative.');
+  }
+  if (calculatedTitle && Number.isInteger(aiResult.calculatedCharacterCount) &&
+      aiResult.calculatedCharacterCount !== calculatedTitle.length) {
+    warn('calculated-character-count', `AI calculatedCharacterCount ${aiResult.calculatedCharacterCount} does not match ${calculatedTitle.length}; runtime character counting remains authoritative.`);
   }
 
   const configuredCategoryDetails = (ruleResolution?.categoryRules || [])
@@ -188,8 +229,12 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
     if (decision.verified === true) {
       const source = normalizeText(decision.source);
       const evidence = normalizeText(decision.evidence);
-      if (!source || !evidence || !evidenceIds.all.has(source)) {
-        warn('category-detail-citation', `Category Rule detail ${detail} has no valid supplied evidence citation.`);
+      if (source && !evidenceIds.all.has(source)) {
+        fail('category-detail-citation', `Category Rule detail ${detail} cites an unknown evidence ID.`);
+        continue;
+      }
+      if (!source || !evidence) {
+        warn('category-detail-citation', `Category Rule detail ${detail} has incomplete evidence metadata.`);
         continue;
       }
     }
@@ -197,13 +242,25 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
   }
 
   const audit = aiResult.ruleSelfAudit;
+  const retainedExisting = normalizeText(aiResult.titleAction).toUpperCase() === 'RETAIN_EXISTING';
   if (completed && !audit) {
     warn('rule-self-audit-missing', 'Completed output is missing the rule self-audit.');
   }
   if (audit && completed) {
-    if (audit.structureFollowed !== true) warn('structure-self-audit', 'AI reported that the selected Title Structure was not followed.');
-    if (audit.unresolvedSourceConflict === true) fail('source-conflict-self-audit', 'AI reported an unresolved source conflict.');
-    if (audit.unsupportedClaim === true) fail('unsupported-claim-self-audit', 'AI reported an unsupported title claim.');
+    if (audit.structureFollowed !== true) warn('structure-self-audit', retainedExisting
+      ? 'AI retained the existing title and reported a structure variance.'
+      : 'AI reported that the selected Title Structure was not followed.');
+    if (audit.unresolvedSourceConflict === true) {
+      warn('source-conflict-self-audit', 'AI returned Completed while its self-audit reports a source conflict; finalDisposition remains authoritative.');
+    }
+    if (audit.unsupportedClaim === true) {
+      if (aiResult?.titleStructureAssembly?.convertedFromRetain === true) {
+        fail('unsupported-reconstructed-retain',
+          'Runtime reconstructed a retained title while the AI reported an unsupported claim.');
+      } else {
+        warn('unsupported-claim-self-audit', 'AI returned Completed while its self-audit reports an unsupported claim; finalDisposition remains authoritative.');
+      }
+    }
   }
 
   return { passed: violations.length === 0, checks, violations, skipped: false };

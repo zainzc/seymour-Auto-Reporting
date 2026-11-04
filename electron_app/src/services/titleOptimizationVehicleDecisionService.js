@@ -78,6 +78,33 @@ function sourceContainsCitation(sourceEvidence, citation) {
   return Boolean(source && selected && source.includes(selected));
 }
 
+function rangesCoverRange(applications, start, end) {
+  const ranges = applications.map(item => ({
+    start: Number(item?.startYear ?? text(item?.evidence).match(/^((?:19|20)\d{2})/)?.[1]),
+    end: Number(item?.endYear ?? text(item?.evidence).match(/^((?:19|20)\d{2})(?:-((?:19|20)\d{2}))?/)?.[2] ??
+      text(item?.evidence).match(/^((?:19|20)\d{2})/)?.[1])
+  })).filter(item => Number.isInteger(item.start) && Number.isInteger(item.end))
+    .sort((a, b) => a.start - b.start || a.end - b.end);
+  let coveredThrough = null;
+  for (const range of ranges) {
+    if (range.end < start || range.start > end) continue;
+    if (coveredThrough === null) {
+      if (range.start > start) return false;
+      coveredThrough = range.end;
+    } else if (range.start <= coveredThrough + 1) {
+      coveredThrough = Math.max(coveredThrough, range.end);
+    }
+    if (coveredThrough >= end) return true;
+  }
+  return false;
+}
+
+function compositeModelSupported(value, model) {
+  if (containsModel(value, model)) return true;
+  const tokens = text(model).toLowerCase().match(/[a-z]+\d+[a-z]*|\d+[a-z]+|[a-z]{2,}|\d+/g) || [];
+  return tokens.length > 1 && tokens.every(token => containsModel(value, token));
+}
+
 function semicolonValues(value) {
   return citationText(value).split(';').map(text).filter(Boolean);
 }
@@ -101,42 +128,74 @@ function resolveVehicleDecision(decision, promptArtifact, title) {
       (!hasParsedFitmentCandidates && !text(evidence))) {
     return reject('INCOMPLETE_DECISION', 'Vehicle decision is missing make, model, years, source, or reason.');
   }
-  const trustedApplications = hasParsedFitmentCandidates
-    ? titleCandidates.map(item => ({ id: item.id, source: 'Title Fitment Candidate', evidence: item.evidence }))
-    : [
-        ...titleCandidates.map(item => ({ id: item.id, source: 'Title Fitment Candidate', evidence: item.evidence })),
-        ...supplied
-      ];
-  if (trustedApplications.length === 0) {
+  const candidateApplications = titleCandidates.map(item => ({ id: item.id,
+    source: 'Title Fitment Candidate', evidence: item.evidence }));
+  const candidateSourceRows = titleCandidates.flatMap(item => Array.isArray(item.sourceRows)
+    ? item.sourceRows.map(row => ({ id: row.id, source: 'Title Fitment Source Row', evidence: row.evidence }))
+    : []);
+  const trustedApplications = [...candidateApplications, ...candidateSourceRows, ...supplied];
+  if (trustedApplications.length === 0 || (hasParsedFitmentCandidates && candidateApplications.length === 0)) {
     return reject('NO_TRUSTED_APPLICATION', 'No eligible trusted application supports this vehicle decision.');
   }
   const years = text(yearRange).match(/^((?:19|20)\d{2})(?:-((?:19|20)\d{2}))?$/);
   if (!years || Number(years[1]) > Number(years[2] || years[1])) {
     return reject('INVALID_YEAR_RANGE', 'Vehicle yearRange must be one valid four-digit year or ascending range.');
   }
-  const sourceRefs = sourceReferences(source);
+  const decisionEvidenceIds = Array.isArray(decision.evidenceIds)
+    ? decision.evidenceIds.map(text).filter(Boolean) : [];
+  const sourceRefs = decisionEvidenceIds.length ? decisionEvidenceIds : sourceReferences(source);
   const cited = trustedApplications.filter(item => sourceRefs.includes(item.id) || sourceRefs.includes(item.source));
   const allSourcesExist = sourceRefs.length > 0 && sourceRefs.every(ref =>
     cited.some(item => item.id === ref || item.source === ref));
   if (!allSourcesExist) return reject('UNKNOWN_SOURCE', 'Vehicle source must cite eligible trusted source IDs.');
+  const selectedCandidates = hasParsedFitmentCandidates ? titleCandidates.filter(candidate =>
+    sourceRefs.includes(candidate.id) || (candidate.sourceRows || []).some(row => sourceRefs.includes(row.id)) ||
+    cited.some(item => item.id !== candidate.id && sourceContainsCitation(item.evidence, candidate.evidence)))
+    .map(candidate => ({ id: candidate.id, source: 'Title Fitment Candidate', evidence: candidate.evidence,
+      startYear: candidate.startYear, endYear: candidate.endYear })) : [];
+  if (hasParsedFitmentCandidates && selectedCandidates.length === 0) {
+    return reject('UNKNOWN_SOURCE', 'Vehicle evidence must identify at least one eligible fitment application.');
+  }
   const citation = hasParsedFitmentCandidates
-    ? cited.map(item => text(item.evidence)).join('; ') : citationText(evidence);
+    ? selectedCandidates.map(item => text(item.evidence)).join('; ')
+    : decisionEvidenceIds.length ? cited.map(item => text(item.evidence)).join('; ') : citationText(evidence);
   const citationSegments = semicolonValues(citation);
   const allCitationsExist = citationSegments.length > 0 && citationSegments.every(segment =>
     cited.some(item => sourceContainsCitation(item.evidence, segment)));
   const selectedStart = Number(years[1]);
   const selectedEnd = Number(years[2] || years[1]);
   const complete = completeApplicationRange(citation, make, model, selectedStart, selectedEnd);
+  const advertisedScope = text(fitmentSelection?.advertisedYearScope?.yearRange);
+  const advertisedYears = advertisedScope.match(/^((?:19|20)\d{2})(?:-((?:19|20)\d{2}))?$/);
+  const citedEvidence = cited.map(item => text(item?.evidence)).filter(Boolean).join('; ');
+  const canonicalAllowedScopes = promptArtifact?.userPayload?.canonicalListingContext?.vehicle?.allowedYearScopes || [];
+  const trustedFallbackTuple = !hasParsedFitmentCandidates && canonicalAllowedScopes.includes(text(yearRange)) &&
+    contains(citedEvidence, make) && containsModel(citedEvidence, model) && contains(citedEvidence, yearRange);
+  const parsedIdentitySupported = !hasParsedFitmentCandidates ||
+    ((contains(citedEvidence, make) || contains(citation, make)) && compositeModelSupported(citation, model));
+  const advertisedScopeSupported = Boolean(advertisedYears && (hasParsedFitmentCandidates
+    ? rangesCoverRange(selectedCandidates, Number(advertisedYears[1]), Number(advertisedYears[2] || advertisedYears[1]))
+    : applicationsCoverRange(citation, make, model,
+      Number(advertisedYears[1]), Number(advertisedYears[2] || advertisedYears[1]))));
   if (!allCitationsExist) return reject('UNSUPPORTED_CITATION', 'Vehicle evidence must quote exact supported source text.');
-  if (!applicationsCoverRange(citation, make, model, selectedStart, selectedEnd) ||
-      complete?.start !== selectedStart || complete?.end !== selectedEnd) {
+  if (!parsedIdentitySupported || (!trustedFallbackTuple && (hasParsedFitmentCandidates
+    ? !rangesCoverRange(selectedCandidates, selectedStart, selectedEnd)
+    : !applicationsCoverRange(citation, make, model, selectedStart, selectedEnd)))) {
+    return reject('UNSUPPORTED_YEAR_RANGE', 'Cited rows do not cover exactly the selected make, model, and continuous year range.');
+  }
+  if (advertisedScopeSupported && text(yearRange) !== advertisedScope) {
+    return reject('ADVERTISED_YEAR_SCOPE_MISMATCH',
+      `Vehicle yearRange must preserve the supported existing advertised scope ${advertisedScope}.`);
+  }
+  if (!hasParsedFitmentCandidates && !trustedFallbackTuple && !advertisedScopeSupported &&
+      (complete?.start !== selectedStart || complete?.end !== selectedEnd)) {
     return reject('UNSUPPORTED_YEAR_RANGE', 'Cited rows do not cover exactly the selected make, model, and continuous year range.');
   }
   if (!contains(title, make) || !containsModel(title, model) || !contains(title, yearRange)) {
     return reject('TITLE_IDENTITY_MISMATCH', 'Title must contain the selected year range, make, and model.');
   }
   return { verified: true, decision: { ...decision, make: text(make), model: text(model), yearRange: text(yearRange),
-    source: sourceRefs.join(';'), evidence: citationSegments.join('; ') } };
+    source: text(source), evidenceIds: sourceRefs, evidence: citationSegments.join('; ') } };
 }
 
 function vehicleSourceResolution(sourceResolution, verification) {

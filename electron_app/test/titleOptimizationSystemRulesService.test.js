@@ -19,11 +19,12 @@ test('canonical System Rules returns the exact locked SR-01 through SR-15 metada
   assert.ok(rules.every(rule => rule.source === 'client-v5' && rule.version === 'v5' && rule.locked === true));
   assert.match(rules[14].behavior, /AI reviews supplied listing evidence/i);
   assert.match(rules[13].behavior, /Proposed title would degrade existing title/);
-  assert.match(rules[2].behavior, /Enforced by the runtime validator/i);
+  assert.match(rules[2].behavior, /AI applies this semantic rule/i);
   assert.match(rules[14].behavior, /AI Evidence Check/);
   assert.match(rules[14].behavior, /no separate human approval is required/i);
-  assert.match(rules[14].behavior, /Code does not independently infer semantic fitment, side, or category/i);
-  assert.match(rules[14].behavior, /enforces the 80-character maximum/i);
-  assert.match(rules[14].behavior, /title over 80 characters is Needs Review/i);
+  assert.match(rules[14].behavior, /does not independently infer semantic fitment, side, materiality, no-degrade, or category/i);
+  assert.match(rules[14].behavior, /title cannot be blank or exceed 80 characters/i);
+  assert.match(rules[14].behavior, /verified SKU must appear exactly once at the end/i);
+  assert.match(rules[14].behavior, /selected vehicle tuple.*advertised year scope/i);
   assert.notEqual(getTitleOptimizationSystemRules(), rules);
 });
