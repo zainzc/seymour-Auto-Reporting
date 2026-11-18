@@ -24,6 +24,18 @@
       box-sizing: border-box;
     }
 
+    .qb-sr-only {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
     body {
       margin: 0;
       padding: 24px 14px 32px;
@@ -37,7 +49,7 @@
     }
 
     .container {
-      max-width: 1080px;
+      max-width: 1280px;
       margin: 0 auto;
       display: grid;
       gap: 16px;
@@ -133,7 +145,7 @@
 
     .data-type-grid {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
+      grid-template-columns: repeat(5, minmax(0, 1fr));
       gap: 10px;
       margin-top: 8px;
     }
@@ -303,6 +315,929 @@
       line-height: 1.5;
     }
 
+    .qb-overview {
+      display: none;
+      gap: 14px;
+      padding: 0;
+      overflow: hidden;
+    }
+
+    .qb-page-header {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      align-items: center;
+      flex-wrap: wrap;
+      padding: 18px;
+      margin-bottom: 0;
+      background:
+        linear-gradient(135deg, rgba(11, 92, 171, 0.10), rgba(15, 138, 106, 0.08)),
+        #f8fbff;
+      border-bottom: 1px solid #d8e4f2;
+    }
+
+    .qb-page-title h2 {
+      margin: 0 0 5px;
+      color: #183d66;
+      font-size: 22px;
+      line-height: 1.15;
+    }
+
+    .qb-page-title p {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .qb-header-actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+
+    .qb-badge {
+      display: inline-flex;
+      align-items: center;
+      border-radius: 999px;
+      border: 1px solid #c8d8ea;
+      background: #f4f8fd;
+      color: #244a73;
+      font-size: 11px;
+      font-weight: 800;
+      padding: 4px 9px;
+      line-height: 1.2;
+      text-transform: uppercase;
+      letter-spacing: 0.02em;
+    }
+
+    .qb-badge.green {
+      background: #ddf4ec;
+      border-color: #b8e4d3;
+      color: #0c6b52;
+    }
+
+    .qb-badge.yellow {
+      background: #fff4d8;
+      border-color: #ead28d;
+      color: #805800;
+    }
+
+    .qb-badge.red {
+      background: #f8dfdd;
+      border-color: #edbdb8;
+      color: #8f261f;
+    }
+
+    .qb-badge.gray {
+      background: #edf1f6;
+      border-color: #d1dae5;
+      color: #5c6d82;
+    }
+
+    .qb-badge.blue {
+      background: #e2f0ff;
+      border-color: #bbd8f5;
+      color: #185f9e;
+    }
+
+    .qb-refresh-meta {
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 700;
+    }
+
+    .qb-run-selector {
+      display: grid;
+      grid-template-columns: minmax(210px, 300px) 1fr;
+      gap: 16px;
+      align-items: end;
+    }
+
+    .qb-run-selector label,
+    .qb-run-caption {
+      display: block;
+      margin-bottom: 6px;
+      color: #2b4a71;
+      font-size: 14px;
+      font-weight: 700;
+    }
+
+    .qb-run-options {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .qb-run-option {
+      width: auto;
+      min-height: 44px;
+      padding: 9px 14px;
+      border: 1px solid #b9cce3;
+      border-radius: 9px;
+      background: #f7faff;
+      color: #244a73;
+      cursor: pointer;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 800;
+    }
+
+    .qb-run-option[aria-pressed="true"] {
+      border-color: var(--brand);
+      background: var(--brand);
+      color: #ffffff;
+    }
+
+    .qb-run-option:focus-visible {
+      outline: 3px solid rgba(11, 92, 171, 0.22);
+      outline-offset: 2px;
+    }
+
+    #qb-overview-content {
+      background: #f5f8fc;
+      min-height: 180px;
+    }
+
+    .qb-section-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      padding: 16px;
+      background: #f5f8fc;
+    }
+
+    .qb-card {
+      border: 1px solid #d7e3f1;
+      background: #ffffff;
+      border-radius: 10px;
+      padding: 16px;
+      box-shadow: 0 8px 16px rgba(12, 35, 58, 0.045);
+      min-width: 0;
+    }
+
+    .qb-card.primary {
+      background:
+        linear-gradient(135deg, #ffffff 0%, #f4f9ff 52%, #f2fbf8 100%);
+      border-color: #b7d0ea;
+      box-shadow: 0 12px 24px rgba(11, 92, 171, 0.08);
+    }
+
+    .qb-card.full {
+      grid-column: 1 / -1;
+    }
+
+    .qb-card h4 {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin: 0 0 12px;
+      padding-bottom: 9px;
+      border-bottom: 1px solid #e5eef8;
+      color: #173d66;
+      font-size: 15px;
+      line-height: 1.25;
+    }
+
+    .qb-kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .qb-kv {
+      border: 1px solid #e6eef8;
+      background: #fbfdff;
+      border-radius: 8px;
+      padding: 9px 10px;
+      min-width: 0;
+    }
+
+    .qb-kv-label {
+      color: #6a7f98;
+      font-size: 10px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-bottom: 5px;
+    }
+
+    .qb-kv-value {
+      color: #142e4d;
+      font-size: 13px;
+      font-weight: 700;
+      overflow-wrap: anywhere;
+      line-height: 1.35;
+    }
+
+    .qb-link-inline {
+      color: #185f9e;
+      text-decoration: underline;
+      word-break: break-all;
+    }
+
+    .qb-metrics {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .qb-metric {
+      background:
+        linear-gradient(180deg, #ffffff 0%, #f7fbff 100%);
+      border: 1px solid #d8e5f4;
+      border-left: 4px solid #0b5cab;
+      border-radius: 9px;
+      padding: 12px;
+      min-width: 0;
+    }
+
+    .qb-metric-value {
+      color: #0d335b;
+      font-size: 24px;
+      font-weight: 900;
+      line-height: 1.1;
+    }
+
+    .qb-metric-label {
+      color: #5d728b;
+      font-size: 11px;
+      font-weight: 800;
+      margin-top: 5px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+
+    .qb-table-wrap {
+      overflow-x: auto;
+      border: 1px solid #d6e2f0;
+      border-radius: 9px;
+      background: #ffffff;
+    }
+
+    .qb-error-table-scroll {
+      max-height: 360px;
+      overflow: auto;
+    }
+
+    .qb-attempts-scroll {
+      max-height: 320px;
+      overflow: auto;
+    }
+
+    .qb-table {
+      width: 100%;
+      border-collapse: collapse;
+      min-width: 760px;
+      font-size: 12px;
+    }
+
+    .qb-table th,
+    .qb-table td {
+      padding: 10px 12px;
+      border-bottom: 1px solid #edf3f9;
+      text-align: left;
+      color: #223f61;
+    }
+
+    .qb-table th {
+      background: #eef5fd;
+      color: #315a87;
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+    }
+
+    .qb-table td:not(:first-child) {
+      font-weight: 800;
+      color: #173d66;
+    }
+
+    .qb-table tbody tr:nth-child(even) td {
+      background: #fbfdff;
+    }
+
+    .qb-table tbody tr:hover td {
+      background: #f4f9ff;
+    }
+
+    .qb-table tr:last-child td {
+      border-bottom: none;
+    }
+
+    .qb-empty,
+    .qb-warning,
+    .qb-error-state {
+      border-radius: 9px;
+      padding: 12px 13px;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .qb-empty {
+      border: 1px dashed #cbd9e9;
+      background: #f8fbff;
+      color: #5e748d;
+    }
+
+    .qb-warning {
+      border: 1px solid #ead28d;
+      background: #fff8e8;
+      color: #735000;
+      margin: 16px 16px 12px;
+    }
+
+    .qb-refresh-notice {
+      border: 1px solid #bbd8f5;
+      background: #eff7ff;
+      color: #225f9a;
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-size: 13px;
+      font-weight: 700;
+      margin: 16px 16px 12px;
+    }
+
+    .qb-error-state {
+      border: 1px solid #edbdb8;
+      background: #fff0ee;
+      color: #8f261f;
+    }
+
+    #qb-overview-content > .qb-error-state {
+      margin: 16px;
+    }
+
+    .qb-link-row {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .qb-link-btn {
+      width: auto;
+      padding: 8px 12px;
+      font-size: 13px;
+      border-radius: 8px;
+    }
+
+    .qb-settings-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      align-items: end;
+    }
+
+    .qb-settings-card {
+      background:
+        linear-gradient(135deg, rgba(11, 92, 171, 0.08), rgba(15, 138, 106, 0.08)),
+        #ffffff;
+      border-color: #bed4ea;
+    }
+
+    .qb-settings-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      margin-bottom: 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid #d9e6f4;
+    }
+
+    .qb-settings-title h4 {
+      margin: 0 0 4px;
+      font-size: 18px;
+      color: #173f69;
+    }
+
+    .qb-settings-title p {
+      margin: 0;
+      color: #5d728b;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .qb-setting-tile {
+      background: rgba(255, 255, 255, 0.78);
+      border: 1px solid #d8e4f2;
+      border-radius: 12px;
+      padding: 13px;
+      min-height: 92px;
+    }
+
+    .qb-setting-tile strong {
+      color: #173d66;
+    }
+
+    .qb-toggle-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-height: 42px;
+      flex-wrap: wrap;
+    }
+
+    .qb-toggle {
+      position: relative;
+      display: inline-flex;
+      width: 54px;
+      height: 30px;
+      flex: 0 0 auto;
+    }
+
+    .qb-toggle input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .qb-toggle-slider {
+      position: absolute;
+      cursor: pointer;
+      inset: 0;
+      background: #c9d5e4;
+      border-radius: 999px;
+      transition: background 0.15s ease;
+    }
+
+    .qb-toggle-slider::before {
+      content: "";
+      position: absolute;
+      width: 24px;
+      height: 24px;
+      left: 3px;
+      top: 3px;
+      background: #ffffff;
+      border-radius: 50%;
+      box-shadow: 0 3px 8px rgba(24, 50, 83, 0.22);
+      transition: transform 0.15s ease;
+    }
+
+    .qb-toggle input:checked + .qb-toggle-slider {
+      background: var(--accent);
+    }
+
+    .qb-toggle input:focus-visible + .qb-toggle-slider {
+      outline: 3px solid var(--brand);
+      outline-offset: 3px;
+    }
+
+    .qb-toggle input:checked + .qb-toggle-slider::before {
+      transform: translateX(24px);
+    }
+
+    .qb-settings-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 14px;
+      padding-top: 12px;
+      border-top: 1px solid #d9e6f4;
+    }
+
+    .qb-settings-hint {
+      margin-top: 8px;
+      color: #5d728b;
+      font-size: 12px;
+      line-height: 1.45;
+    }
+
+    .qb-attempt-list {
+      display: grid;
+      gap: 8px;
+      margin-top: 10px;
+    }
+
+    .qb-attempt {
+      border: 1px solid #dce7f3;
+      border-left: 4px solid #8da4c0;
+      background: #ffffff;
+      border-radius: 9px;
+      padding: 9px 10px;
+    }
+
+    .qb-attempt.success {
+      border-left-color: #0f8a6a;
+    }
+
+    .qb-attempt.error {
+      border-left-color: #b53d35;
+    }
+
+    .qb-attempt-title {
+      font-size: 13px;
+      font-weight: 800;
+      color: #1c3d63;
+      margin-bottom: 3px;
+    }
+
+    .qb-attempt-meta {
+      font-size: 12px;
+      color: #637a94;
+      line-height: 1.45;
+    }
+
+    .qb-control-panel {
+      padding: 0;
+      overflow: hidden;
+    }
+
+    .qb-control-hero {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 18px;
+      border-bottom: 1px solid #d9e6f4;
+      background:
+        radial-gradient(circle at 92% 12%, rgba(11, 92, 171, 0.14), transparent 36%),
+        linear-gradient(135deg, #f6fbff 0%, #effaf6 100%);
+    }
+
+    .qb-control-hero.active {
+      background:
+        radial-gradient(circle at 92% 12%, rgba(15, 138, 106, 0.18), transparent 36%),
+        linear-gradient(135deg, #f3fff9 0%, #edf9ff 100%);
+    }
+
+    .qb-control-hero.paused {
+      background:
+        radial-gradient(circle at 92% 12%, rgba(141, 164, 192, 0.20), transparent 36%),
+        linear-gradient(135deg, #f8fbff 0%, #f1f6fb 100%);
+    }
+
+    .qb-control-copy {
+      min-width: 0;
+    }
+
+    .qb-control-eyebrow {
+      color: #5d728b;
+      font-size: 11px;
+      font-weight: 900;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      margin-bottom: 5px;
+    }
+
+    .qb-control-copy h4 {
+      margin: 0 0 4px;
+      color: #123961;
+      font-size: 22px;
+      line-height: 1.15;
+    }
+
+    .qb-control-copy p {
+      margin: 0;
+      color: #526b86;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .qb-control-switch-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex: 0 0 auto;
+      background: rgba(255, 255, 255, 0.76);
+      border: 1px solid #cfdeee;
+      border-radius: 999px;
+      padding: 8px 10px;
+      box-shadow: 0 8px 18px rgba(18, 57, 97, 0.08);
+    }
+
+    .qb-control-body {
+      padding: 16px 18px 18px;
+    }
+
+    .qb-control-grid {
+      display: grid;
+      grid-template-columns: 1.1fr 1fr 1.2fr;
+      gap: 10px;
+    }
+
+    .qb-control-item {
+      border: 1px solid #d8e4f2;
+      background: #ffffff;
+      border-radius: 12px;
+      padding: 12px;
+      min-width: 0;
+    }
+
+    .qb-control-label {
+      color: #627790;
+      font-size: 11px;
+      font-weight: 900;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      margin-bottom: 6px;
+    }
+
+    .qb-control-value {
+      color: #14375d;
+      font-size: 15px;
+      font-weight: 900;
+      overflow-wrap: anywhere;
+    }
+
+    .qb-control-note {
+      margin-top: 6px;
+      color: #627790;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+
+    .qb-control-actions {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid #d9e6f4;
+    }
+
+    .qb-workflow-schedules {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+
+    .qb-workflow-card {
+      display: flex;
+      min-width: 0;
+      min-height: 238px;
+      flex-direction: column;
+      padding: 18px;
+      border: 1px solid #d2dfef;
+      border-radius: 12px;
+      background: #ffffff;
+      box-shadow: 0 8px 18px rgba(12, 35, 58, 0.05);
+      transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+    }
+
+    .qb-workflow-card.active {
+      border-color: #8fcbb8;
+      background: linear-gradient(180deg, #ffffff 0%, #f2fbf7 100%);
+      box-shadow: 0 10px 22px rgba(15, 138, 106, 0.10);
+    }
+
+    .qb-workflow-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .qb-workflow-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .qb-workflow-index {
+      display: inline-grid;
+      width: 32px;
+      height: 32px;
+      place-items: center;
+      flex: 0 0 32px;
+      border-radius: 9px;
+      background: #e5f0fc;
+      color: var(--brand);
+      font-size: 12px;
+      font-weight: 900;
+    }
+
+    .qb-workflow-title {
+      color: #173d66;
+      font-size: 15px;
+      font-weight: 900;
+    }
+
+    .qb-workflow-description {
+      min-height: 38px;
+      margin: 12px 0 16px;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.5;
+    }
+
+    .qb-time-capsule {
+      display: flex;
+      min-height: 54px;
+      align-items: center;
+      gap: 10px;
+      padding: 5px 8px 5px 14px;
+      border: 1px solid #bfd0e5;
+      border-radius: 12px;
+      background: linear-gradient(180deg, #ffffff 0%, #f4f8fd 100%);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 5px 14px rgba(12, 35, 58, 0.06);
+      transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+    }
+
+    .qb-time-capsule:hover {
+      border-color: #91add0;
+    }
+
+    .qb-time-capsule:focus-within {
+      border-color: var(--brand);
+      box-shadow: 0 0 0 3px rgba(11, 92, 171, 0.14), 0 10px 20px rgba(11, 92, 171, 0.10);
+    }
+
+    .qb-workflow-card.active .qb-time-capsule {
+      border-color: #8fcbb8;
+      background: linear-gradient(180deg, #ffffff 0%, #edf9f4 100%);
+    }
+
+    .qb-workflow-time {
+      min-width: 0;
+      min-height: 42px;
+      flex: 1 1 auto;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      box-shadow: none;
+      color: #102f52;
+      font-size: 18px;
+      font-weight: 900;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .qb-workflow-time:focus {
+      border: 0;
+      box-shadow: none;
+    }
+
+    .qb-timezone-chip {
+      display: inline-flex;
+      min-width: 34px;
+      min-height: 30px;
+      align-items: center;
+      justify-content: center;
+      border: 1px solid #c5d7eb;
+      border-radius: 8px;
+      background: #e8f1fb;
+      color: #2c5b89;
+      font-size: 11px;
+      font-weight: 900;
+      letter-spacing: 0.06em;
+    }
+
+    .qb-workflow-footer {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid #e0e9f4;
+    }
+
+    .qb-workflow-next-run {
+      margin-top: 5px;
+      color: #14375d;
+      font-size: 13px;
+      font-weight: 800;
+      font-variant-numeric: tabular-nums;
+      overflow-wrap: anywhere;
+    }
+
+    .qb-owner-card {
+      margin-top: 0;
+    }
+
+    .qb-owner-card h4 {
+      margin: 0 0 10px;
+      color: #173d66;
+      font-size: 15px;
+    }
+
+    .qb-owner-current,
+    .qb-owner-selected {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+
+    .qb-owner-search {
+      margin-bottom: 10px;
+    }
+
+    .qb-user-results {
+      display: grid;
+      gap: 8px;
+      max-height: 260px;
+      overflow-y: auto;
+      margin-bottom: 12px;
+    }
+
+    .qb-user-result {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      border: 1px solid #dce7f3;
+      background: #ffffff;
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+
+    .qb-user-result.selected {
+      background: #f1f8ff;
+      border-color: #bcd6f2;
+    }
+
+    .qb-user-name {
+      color: #173d66;
+      font-weight: 900;
+      font-size: 13px;
+      margin-bottom: 3px;
+    }
+
+    .qb-user-meta {
+      color: #637a94;
+      font-size: 12px;
+      line-height: 1.35;
+      overflow-wrap: anywhere;
+    }
+
+    .qb-readonly-input {
+      background: #f3f7fb !important;
+      color: #14375d !important;
+      font-weight: 800;
+    }
+
+    .qb-attempts-panel {
+      display: none;
+      margin-top: 12px;
+      border-top: 1px solid #d9e6f4;
+      padding-top: 12px;
+    }
+
+    .qb-confirm-panel {
+      display: none;
+      margin-top: 12px;
+      padding: 12px;
+      border: 1px solid #ead28d;
+      border-radius: 10px;
+      background: #fff8e8;
+      color: #735000;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .qb-confirm-actions {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 10px;
+    }
+
+    .qb-loading-state {
+      padding: 16px;
+      border: 1px solid #cfe0f3;
+      border-radius: 12px;
+      background:
+        linear-gradient(135deg, rgba(11, 92, 171, 0.08), rgba(15, 138, 106, 0.06)),
+        #fbfdff;
+      color: #1f4d7d;
+    }
+
+    .qb-loading-state h4 {
+      margin: 0 0 6px;
+      color: #07396d;
+      font-size: 16px;
+    }
+
+    .qb-loading-state p {
+      margin: 0;
+      color: #4d6f92;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+
+    .qb-loading-label {
+      margin: 0 0 10px;
+      color: #174e83;
+      font-size: 13px;
+      font-weight: 700;
+    }
+
+    .qb-skeleton {
+      min-height: 18px;
+      border-radius: 8px;
+      background: linear-gradient(90deg, #edf3fa 25%, #f8fbff 37%, #edf3fa 63%);
+      background-size: 400% 100%;
+      animation: shimmer 1.2s ease-in-out infinite;
+    }
+
+    @keyframes shimmer {
+      0% { background-position: 100% 0; }
+      100% { background-position: 0 0; }
+    }
+
     .inline-action-row {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -470,9 +1405,37 @@
       .data-type-grid {
         grid-template-columns: 1fr 1fr;
       }
+
+      .qb-section-grid,
+      .qb-kv-grid,
+      .qb-settings-grid,
+      .qb-control-grid,
+      .qb-workflow-schedules,
+      .qb-owner-current,
+      .qb-owner-selected {
+        grid-template-columns: 1fr;
+      }
+
+      .qb-control-hero {
+        align-items: flex-start;
+        flex-direction: column;
+      }
+
+      .qb-control-switch-wrap {
+        width: 100%;
+        justify-content: space-between;
+      }
+
+      .qb-metrics {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
     }
 
     @media (max-width: 700px) {
+      .qb-run-selector {
+        grid-template-columns: 1fr;
+        align-items: stretch;
+      }
       .date-range,
       .schedule-controls,
       .inline-action-row {
@@ -490,6 +1453,10 @@
 
       h1 {
         font-size: 24px;
+      }
+
+      .qb-metrics {
+        grid-template-columns: 1fr;
       }
     }
   </style>
@@ -521,8 +1488,137 @@
       <div class="data-type-btn" id="btn-workorders" onclick="selectDataType('workorders')">
         Work Orders
       </div>
+      <div class="data-type-btn" id="btn-quickbooks" onclick="selectDataType('quickbooks')">
+        QuickBooks Automation
+      </div>
       <div class="data-type-btn disabled" id="btn-inventory">
         Inventory
+      </div>
+    </div>
+  </div>
+
+  <div class="card qb-overview" id="quickbooks-overview-card">
+    <div class="qb-page-header">
+      <div class="qb-page-title">
+        <h2>QuickBooks Automation</h2>
+        <p>Monitor the Google Sheets to QuickBooks import process.</p>
+      </div>
+      <div class="qb-header-actions">
+        <span class="qb-badge gray" id="qb-environment-badge">Unknown</span>
+        <span class="qb-refresh-meta" id="qb-last-refreshed">Last refreshed: Never</span>
+        <button class="action-btn secondary qb-link-btn" id="qb-refresh-btn" type="button" onclick="refreshQuickBooksOverview()">
+          Refresh
+        </button>
+      </div>
+    </div>
+
+    <div class="qb-card full qb-settings-card qb-control-panel" id="qb-settings-card" style="margin-bottom: 12px;">
+      <div class="qb-control-hero paused" id="qb-control-hero">
+        <div class="qb-control-copy">
+          <div class="qb-control-eyebrow">Automation control panel</div>
+          <h4 id="qb-schedule-status-text">Workflow Schedules Paused</h4>
+          <p id="qb-schedule-toggle-hint">Configure Main Run and retry workflows independently in Eastern time.</p>
+        </div>
+        <span class="qb-badge gray" id="qb-schedule-status-badge">Paused</span>
+      </div>
+
+      <div class="qb-control-body">
+        <div class="qb-workflow-schedules">
+          <div class="qb-workflow-card" id="qb-workflow-main-card">
+            <div class="qb-workflow-heading"><div class="qb-workflow-title-wrap"><span class="qb-workflow-index">M</span><div class="qb-workflow-title">Main Run</div></div><label class="qb-toggle" aria-label="Main Run daily schedule active toggle"><input type="checkbox" id="qb-schedule-main-enabled" onchange="previewQuickBooksScheduleToggle()" /><span class="qb-toggle-slider"></span></label></div>
+            <div class="qb-workflow-description">Starts the complete daily QuickBooks import workflow.</div>
+            <label class="qb-control-label" for="qb-schedule-main-time">Daily time<span class="qb-sr-only"> Eastern time</span></label><div class="qb-time-capsule"><input class="qb-workflow-time" type="time" id="qb-schedule-main-time" step="60" value="01:00" /><span class="qb-timezone-chip" aria-hidden="true">ET</span></div>
+            <div class="qb-workflow-footer"><span class="qb-badge gray" id="qb-schedule-main-badge">Paused</span><div class="qb-workflow-next-run" id="qb-schedule-main-next-run">No run scheduled</div></div>
+          </div>
+          <div class="qb-workflow-card" id="qb-workflow-retry1-card">
+            <div class="qb-workflow-heading"><div class="qb-workflow-title-wrap"><span class="qb-workflow-index">R1</span><div class="qb-workflow-title">Retry 1</div></div><label class="qb-toggle" aria-label="Retry 1 daily schedule active toggle"><input type="checkbox" id="qb-schedule-retry1-enabled" onchange="previewQuickBooksScheduleToggle()" /><span class="qb-toggle-slider"></span></label></div>
+            <div class="qb-workflow-description">Reprocesses eligible records after the Main Run completes.</div>
+            <label class="qb-control-label" for="qb-schedule-retry1-time">Daily time<span class="qb-sr-only"> Eastern time</span></label><div class="qb-time-capsule"><input class="qb-workflow-time" type="time" id="qb-schedule-retry1-time" step="60" value="06:00" /><span class="qb-timezone-chip" aria-hidden="true">ET</span></div>
+            <div class="qb-workflow-footer"><span class="qb-badge gray" id="qb-schedule-retry1-badge">Paused</span><div class="qb-workflow-next-run" id="qb-schedule-retry1-next-run">No run scheduled</div></div>
+          </div>
+          <div class="qb-workflow-card" id="qb-workflow-retry2-card">
+            <div class="qb-workflow-heading"><div class="qb-workflow-title-wrap"><span class="qb-workflow-index">R2</span><div class="qb-workflow-title">Retry 2</div></div><label class="qb-toggle" aria-label="Retry 2 daily schedule active toggle"><input type="checkbox" id="qb-schedule-retry2-enabled" onchange="previewQuickBooksScheduleToggle()" /><span class="qb-toggle-slider"></span></label></div>
+            <div class="qb-workflow-description">Runs the final retry pass for records still requiring processing.</div>
+            <label class="qb-control-label" for="qb-schedule-retry2-time">Daily time<span class="qb-sr-only"> Eastern time</span></label><div class="qb-time-capsule"><input class="qb-workflow-time" type="time" id="qb-schedule-retry2-time" step="60" value="10:00" /><span class="qb-timezone-chip" aria-hidden="true">ET</span></div>
+            <div class="qb-workflow-footer"><span class="qb-badge gray" id="qb-schedule-retry2-badge">Paused</span><div class="qb-workflow-next-run" id="qb-schedule-retry2-next-run">No run scheduled</div></div>
+          </div>
+        </div>
+
+        <div class="qb-control-actions">
+          <button class="action-btn success qb-link-btn" id="qb-save-settings-btn" type="button" onclick="saveQuickBooksScheduleSettings()">Save Settings</button>
+          <button class="action-btn secondary qb-link-btn" id="qb-run-now-btn" type="button" onclick="runQuickBooksNow()">Run Now</button>
+          <button class="action-btn secondary log-toolbar-btn" id="qb-toggle-attempts-btn" type="button" onclick="toggleQuickBooksAttempts()">View Recent Attempts</button>
+        </div>
+        <div class="status-box hidden" id="qb-settings-status"></div>
+        <div class="qb-confirm-panel" id="qb-run-now-confirm">
+          <strong>Choose a production workflow to run now</strong><br>
+          This immediately calls the selected live n8n webhook.
+          <div class="qb-confirm-actions">
+            <button class="action-btn success qb-link-btn" type="button" onclick="confirmQuickBooksRunNow('main')">Main Run</button>
+            <button class="action-btn secondary qb-link-btn" type="button" onclick="confirmQuickBooksRunNow('retry1')">Retry 1</button>
+            <button class="action-btn secondary qb-link-btn" type="button" onclick="confirmQuickBooksRunNow('retry2')">Retry 2</button>
+            <button class="action-btn secondary qb-link-btn" type="button" onclick="cancelQuickBooksRunNow()">Cancel</button>
+          </div>
+        </div>
+
+        <div class="qb-attempts-panel" id="qb-attempts-panel">
+          <div class="logs-toolbar">
+            <strong>Webhook Start History — All Runs</strong>
+          </div>
+          <div class="logs-container qb-attempts-scroll">
+            <div id="qb-latest-attempt" class="qb-empty">No QuickBooks webhook attempts yet.</div>
+            <div id="qb-attempt-list" class="qb-attempt-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="qb-card full qb-settings-card qb-owner-card" id="qb-owner-card" style="margin-bottom: 12px;">
+      <h4>Notification / Needs Review Owner</h4>
+      <div class="qb-owner-current">
+        <div class="qb-control-item">
+          <div class="qb-control-label">Current Owner</div>
+          <div class="qb-control-value" id="qb-current-owner-name">Loading...</div>
+        </div>
+        <div class="qb-control-item">
+          <div class="qb-control-label">ClickUp ID</div>
+          <div class="qb-control-value" id="qb-current-owner-id">Loading...</div>
+        </div>
+      </div>
+
+      <div class="qb-owner-search">
+        <label for="qb-owner-search-input">Search ClickUp User</label>
+        <input type="text" id="qb-owner-search-input" placeholder="Search by name or email..." oninput="debounceQuickBooksOwnerSearch()" />
+        <div class="qb-control-note">Searches Seymour Auto ClickUp workspace members. Select one or more assignees before saving.</div>
+      </div>
+
+      <div id="qb-owner-results" class="qb-user-results">
+        <div class="qb-empty">Type a name or email to search ClickUp users.</div>
+      </div>
+
+      <div class="qb-owner-selected">
+        <div>
+          <label for="qb-owner-name">Owner Name(s)</label>
+          <input class="qb-readonly-input" type="text" id="qb-owner-name" readonly placeholder="Select ClickUp user(s)" />
+        </div>
+        <div>
+          <label for="qb-owner-clickup-id">ClickUp User ID(s)</label>
+          <input class="qb-readonly-input" type="text" id="qb-owner-clickup-id" readonly placeholder="Select ClickUp user(s)" />
+        </div>
+      </div>
+
+      <div class="qb-control-actions" style="border-top: none; padding-top: 0;">
+        <button class="action-btn success qb-link-btn" id="qb-save-owner-btn" type="button" onclick="saveQuickBooksNotificationOwner()">Save Owner</button>
+      </div>
+      <div class="status-box hidden" id="qb-owner-status"></div>
+    </div>
+
+    <div id="qb-overview-content">
+      <div class="qb-section-grid">
+        <div class="qb-card full">
+          <div class="qb-skeleton" style="width: 36%; margin-bottom: 12px;"></div>
+          <div class="qb-skeleton" style="width: 100%; height: 80px;"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -653,6 +1749,22 @@
   let workOrdersVerificationPollTimer = null;
   let workOrdersExecutionLogs = [];
   let executionLogsCollapsed = false;
+  let quickBooksOverviewPayload = null;
+  let quickBooksOverviewLoading = false;
+  let quickBooksProcessingLoading = false;
+  let quickBooksProcessingRequestId = 0;
+  let quickBooksScheduleStatus = null;
+  let quickBooksScheduleLoading = false;
+  let quickBooksAttemptsCollapsed = true;
+  let quickBooksOwnerStatus = null;
+  let quickBooksSelectedOwners = [];
+  let quickBooksOwnerSearchResults = [];
+  let quickBooksOwnerSearchTimer = null;
+  let quickBooksOwnerSearchRequestId = 0;
+  let quickBooksOwnerUsersPreloading = false;
+  let quickBooksOverviewLoadTimer = null;
+  let quickBooksAutoRefreshTimer = null;
+  const QUICKBOOKS_AUTO_REFRESH_MS = 5 * 60 * 1000;
   const WORK_ORDERS_SCHEDULE_OPTIONS = [
     { value: 'every_1_minute', label: 'Every 1 Minute' },
     { value: 'every_3_minutes', label: 'Every 3 Minutes' },
@@ -675,13 +1787,23 @@
 
   window.addEventListener('beforeunload', () => {
     stopVerificationPolling();
+    stopQuickBooksAutoRefresh();
   });
 
   function selectDataType(type) {
-    if (type !== 'invoices' && type !== 'workorders') return;
+    if (type !== 'invoices' && type !== 'workorders' && type !== 'quickbooks') return;
     currentDataType = type;
     clearAllStatuses();
     applyDataTypeUI();
+    if (currentDataType === 'quickbooks') {
+      loadQuickBooksScheduleStatus();
+      loadQuickBooksNotificationOwner();
+      preloadQuickBooksOwnerUsers();
+      scheduleQuickBooksOverviewLoad(250);
+      startQuickBooksAutoRefresh();
+      return;
+    }
+    stopQuickBooksAutoRefresh();
     loadCurrentSchedule();
     loadSavedSheetId();
     loadSavedDriveFolderId();
@@ -691,12 +1813,14 @@
   }
 
   function getScheduleApi() {
+    if (currentDataType === 'quickbooks') return null;
     return currentDataType === 'workorders' ? window.workOrdersAPI : window.reportingAPI;
   }
 
   function applyDataTypeUI() {
     document.getElementById('btn-invoices').classList.toggle('active', currentDataType === 'invoices');
     document.getElementById('btn-workorders').classList.toggle('active', currentDataType === 'workorders');
+    document.getElementById('btn-quickbooks').classList.toggle('active', currentDataType === 'quickbooks');
 
     const destinationSelect = document.getElementById('destination-label');
     const destinationInfo = document.getElementById('destination-info');
@@ -704,6 +1828,19 @@
     const clickupListGroup = document.getElementById('clickup-list-group');
     const clickupSyncButton = document.getElementById('clickup-sync-now-btn');
     const executionHistoryCard = document.getElementById('execution-history-card');
+    const modeCard = document.getElementById('mode-card');
+    const quickBooksCard = document.getElementById('quickbooks-overview-card');
+
+    if (currentDataType === 'quickbooks') {
+      modeCard.style.display = 'none';
+      quickBooksCard.style.display = 'block';
+      executionHistoryCard.style.display = 'none';
+      stopVerificationPolling();
+      return;
+    }
+
+    modeCard.style.display = 'block';
+    quickBooksCard.style.display = 'none';
 
     if (currentDataType === 'workorders') {
       driveFolderGroup.style.display = 'block';
@@ -818,6 +1955,23 @@
         <div class="log-details">${buildExecutionLogDetails(log) || 'No additional details.'}</div>
       </div>
     `).join('');
+  }
+
+  function formatWorkOrdersEasternTime(value) {
+    if (!value) return 'Never';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return value;
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: 'America/New_York',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true,
+      timeZoneName: 'short'
+    }).format(date);
   }
 
   function toggleExecutionLogs() {
@@ -990,7 +2144,7 @@
           ${schedule.clickupListId ? `<strong>ClickUp List ID:</strong> ${schedule.clickupListId}<br>` : ''}
           ${schedule.endDate ? `<strong>Ends:</strong> ${schedule.endDate}<br>` : ''}
           ${schedule.spreadsheetId ? `<strong>Sheet ID:</strong> ${schedule.spreadsheetId.substring(0, 20)}...<br>` : ''}
-          <strong>Last Run:</strong> ${schedule.lastRun || 'Never'}
+          <strong>Last Run:</strong> ${formatWorkOrdersEasternTime(schedule.lastRun)}
         `;
         document.getElementById('current-schedule').style.display = 'block';
         
@@ -1074,6 +2228,909 @@
     }
   }
 
+  function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, char => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    }[char]));
+  }
+
+  function displayValue(value) {
+    if (value === null || value === undefined || value === '') return 'Unavailable';
+    return String(value);
+  }
+
+  function displayNumber(value) {
+    if (value === null || value === undefined || value === '') return 'Unavailable';
+    const number = Number(value);
+    return Number.isFinite(number) ? String(number) : 'Unavailable';
+  }
+
+  function formatDuration(seconds) {
+    const value = Number(seconds);
+    if (!Number.isFinite(value)) return 'Unavailable';
+    if (value < 60) return `${value}s`;
+    const minutes = Math.floor(value / 60);
+    const remainingSeconds = value % 60;
+    if (minutes < 60) return `${minutes}m ${remainingSeconds}s`;
+    const hours = Math.floor(minutes / 60);
+    const remainingMinutes = minutes % 60;
+    return `${hours}h ${remainingMinutes}m`;
+  }
+
+  function formatQuickBooksTimestamp(value, timezone) {
+    if (!value) return 'Unavailable';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return escapeHtml(value);
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      year: 'numeric',
+      month: 'short',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+      hour12: true
+    }).format(date);
+  }
+
+  function quickBooksBadgeClass(status) {
+    const key = String(status || '').toLowerCase();
+    if (['active', 'completed', 'passed', 'imported'].includes(key)) return 'green';
+    if (['running', 'warning', 'needs review', 'retry queued'].includes(key)) return 'yellow';
+    if (['failed', 'error', 'errors'].includes(key)) return 'red';
+    if (['sandbox', 'production'].includes(key)) return 'blue';
+    return 'gray';
+  }
+
+  function renderQuickBooksLoading() {
+    document.getElementById('qb-overview-content').innerHTML = `
+      <div class="qb-loading-state">
+        <h4>Loading QuickBooks automation data...</h4>
+        <p>Fetching the latest non-retry run, staging totals, preflight status, processing logs, and operational links from Airtable.</p>
+      </div>
+      <div class="qb-section-grid">
+        <div class="qb-card full">
+          <div class="qb-loading-label">Current Automation Status</div>
+          <div class="qb-skeleton" style="width: 32%; margin-bottom: 12px;"></div>
+          <div class="qb-skeleton" style="width: 100%; height: 90px;"></div>
+        </div>
+        <div class="qb-card">
+          <div class="qb-loading-label">Latest Staging Summary</div>
+          <div class="qb-skeleton" style="width: 80%; height: 110px;"></div>
+        </div>
+        <div class="qb-card">
+          <div class="qb-loading-label">Latest Preflight</div>
+          <div class="qb-skeleton" style="width: 80%; height: 110px;"></div>
+        </div>
+        <div class="qb-card full">
+          <div class="qb-loading-label">Results By Transaction Type</div>
+          <div class="qb-skeleton" style="width: 100%; height: 150px;"></div>
+        </div>
+      </div>
+    `;
+  }
+
+  async function loadQuickBooksOverview(selectedRunRecordId = '') {
+    if (quickBooksOverviewLoading) return;
+    const refreshBtn = document.getElementById('qb-refresh-btn');
+    const hadPreviousData = Boolean(quickBooksOverviewPayload?.overview);
+    quickBooksOverviewLoading = true;
+    refreshBtn.disabled = true;
+    refreshBtn.textContent = 'Refreshing...';
+    if (hadPreviousData) {
+      renderQuickBooksOverview(quickBooksOverviewPayload, {
+        refreshing: true
+      });
+    } else {
+      renderQuickBooksLoading();
+    }
+
+    try {
+      const previousRunId = quickBooksOverviewPayload?.overview?.selectedRun?.runId || '';
+      const previousBreakdown = quickBooksOverviewPayload?.overview?.processingBreakdown || null;
+      const result = await window.quickBooksAutomationAPI.getOverview({ selectedRunRecordId });
+      if (!result?.overview) throw new Error(result?.message || 'QuickBooks Automation overview failed to load.');
+      const canReusePreviousBreakdown = previousRunId === result.overview.selectedRun?.runId &&
+        ['success', 'no_records'].includes(previousBreakdown?.status);
+      if (canReusePreviousBreakdown) {
+        result.overview.processingBreakdown = previousBreakdown;
+        result.overview.resultsByTransactionType = previousBreakdown.rows || [];
+      }
+      quickBooksOverviewPayload = result;
+      renderQuickBooksOverview(result);
+      loadQuickBooksProcessingBreakdown(result?.overview?.meta?.processingRunId, canReusePreviousBreakdown ? previousBreakdown : null);
+    } catch (err) {
+      const failedPayload = {
+        success: false,
+        message: err.message || 'QuickBooks Automation overview failed to load.',
+        overview: null
+      };
+      if (hadPreviousData) {
+        renderQuickBooksOverview(quickBooksOverviewPayload, {
+          refreshError: failedPayload.message
+        });
+      } else {
+        quickBooksOverviewPayload = failedPayload;
+        renderQuickBooksOverview(quickBooksOverviewPayload);
+      }
+    } finally {
+      quickBooksOverviewLoading = false;
+      refreshBtn.disabled = false;
+      refreshBtn.textContent = 'Refresh';
+    }
+  }
+
+  function refreshQuickBooksOverview() {
+    loadQuickBooksNotificationOwner();
+    loadQuickBooksOverview(quickBooksOverviewPayload?.overview?.selectedRun?.recordId || '');
+  }
+
+  function selectQuickBooksRunDay(date) {
+    const day = (quickBooksOverviewPayload?.overview?.runDays || []).find(item => item.date === date);
+    if (!day?.runs?.length) return;
+    const run = day.runs.filter(item => !item.isRetry).sort((a, b) => Date.parse(b.startedAt || '') - Date.parse(a.startedAt || ''))[0] || [...day.runs].sort((a, b) => Date.parse(b.startedAt || '') - Date.parse(a.startedAt || ''))[0];
+    loadQuickBooksOverview(run.recordId);
+  }
+
+  function selectQuickBooksRun(encodedRecordId) {
+    const recordId = decodeURIComponent(encodedRecordId || '');
+    if (!recordId || recordId === quickBooksOverviewPayload?.overview?.selectedRun?.recordId) return;
+    loadQuickBooksOverview(recordId);
+  }
+
+  function renderQuickBooksRunSelector(overview) {
+    const days = Array.isArray(overview?.runDays) ? overview.runDays : [];
+    const selectedRun = overview?.selectedRun || null;
+    if (!days.length || !selectedRun) {
+      return '<div class="qb-card full"><div class="qb-empty">No QuickBooks runs are available for selection.</div></div>';
+    }
+    const selectedDay = days.find(day => (day.runs || []).some(run => run.recordId === selectedRun.recordId)) || days[0];
+    return `
+      <div class="qb-card full qb-run-selector" aria-label="QuickBooks run selection">
+        <div>
+          <label for="qb-run-day-select">Run day (Eastern time)</label>
+          <select id="qb-run-day-select" onchange="selectQuickBooksRunDay(this.value)">
+            ${days.map(day => `<option value="${escapeHtml(day.date)}" ${day.date === selectedDay.date ? 'selected' : ''}>${escapeHtml(day.date)}</option>`).join('')}
+          </select>
+        </div>
+        <div>
+          <div id="qb-run-options-label" class="qb-run-caption">Execution</div>
+          <div id="qb-run-options" class="qb-run-options" role="group" aria-labelledby="qb-run-options-label">
+            ${(selectedDay.runs || []).map(run => `<button class="qb-run-option" type="button" aria-pressed="${run.recordId === selectedRun.recordId}" onclick="selectQuickBooksRun('${encodeURIComponent(run.recordId)}')">${escapeHtml(run.label)}</button>`).join('')}
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function startQuickBooksAutoRefresh() {
+    stopQuickBooksAutoRefresh();
+    quickBooksAutoRefreshTimer = setInterval(() => {
+      if (currentDataType !== 'quickbooks') return;
+      loadQuickBooksScheduleStatus();
+      loadQuickBooksOverview(quickBooksOverviewPayload?.overview?.selectedRun?.recordId || '');
+    }, QUICKBOOKS_AUTO_REFRESH_MS);
+  }
+
+  function stopQuickBooksAutoRefresh() {
+    if (!quickBooksAutoRefreshTimer) return;
+    clearInterval(quickBooksAutoRefreshTimer);
+    quickBooksAutoRefreshTimer = null;
+  }
+
+  function scheduleQuickBooksOverviewLoad(delayMs = 0) {
+    clearTimeout(quickBooksOverviewLoadTimer);
+    quickBooksOverviewLoadTimer = setTimeout(() => {
+      if (currentDataType === 'quickbooks') {
+        loadQuickBooksOverview();
+      }
+    }, delayMs);
+  }
+
+  async function loadQuickBooksProcessingBreakdown(runId, previousBreakdown = null) {
+    const target = document.getElementById('qb-processing-results');
+    const selectedRunId = String(runId || '').trim();
+    if (!target || !selectedRunId) return;
+    const requestId = ++quickBooksProcessingRequestId;
+    quickBooksProcessingLoading = true;
+    if (!previousBreakdown) {
+      target.innerHTML = renderTransactionTable({ status: 'deferred', rows: [] });
+    }
+    try {
+      const result = await window.quickBooksAutomationAPI.getProcessingBreakdown({ runId: selectedRunId });
+      if (requestId !== quickBooksProcessingRequestId) return;
+      if (!result?.success) {
+        throw new Error(result?.message || 'Unable to load transaction results.');
+      }
+      const breakdown = result.processingBreakdown || null;
+      if (quickBooksOverviewPayload?.overview && breakdown) {
+        quickBooksOverviewPayload.overview.processingBreakdown = breakdown;
+        quickBooksOverviewPayload.overview.resultsByTransactionType = breakdown.rows || [];
+        quickBooksOverviewPayload.overview.meta.processingRecordsMatched = breakdown.dedupedRecordCount || 0;
+        if (breakdown.summary) {
+          const latestImportSummary = {
+            ...(quickBooksOverviewPayload.overview.latestImportSummary || {}),
+            staged: breakdown.summary.total,
+            imported: breakdown.summary.imported,
+            duplicates: breakdown.summary.duplicates,
+            errors: breakdown.summary.errors
+          };
+          quickBooksOverviewPayload.overview.latestImportSummary = latestImportSummary;
+          const summaryTarget = document.getElementById('qb-import-summary');
+          if (summaryTarget) summaryTarget.innerHTML = renderQuickBooksImportSummary(latestImportSummary);
+          const selectedRunImportedTarget = document.getElementById('qb-selected-run-imported');
+          if (selectedRunImportedTarget) selectedRunImportedTarget.textContent = displayNumber(latestImportSummary.imported);
+        }
+      }
+      target.innerHTML = renderTransactionTable(breakdown);
+    } catch (err) {
+      if (requestId !== quickBooksProcessingRequestId) return;
+      const message = escapeHtml(err.message || 'Unable to load transaction results.');
+      target.innerHTML = previousBreakdown
+        ? `<div class="qb-warning"><strong>Transaction results refresh failed:</strong> ${message} Showing the last loaded results.</div>${renderTransactionTable(previousBreakdown)}`
+        : `<div class="qb-error-state">${message}</div>`;
+    } finally {
+      if (requestId === quickBooksProcessingRequestId) {
+        quickBooksProcessingLoading = false;
+      }
+    }
+  }
+
+  async function loadQuickBooksScheduleStatus() {
+    if (quickBooksScheduleLoading) return;
+    quickBooksScheduleLoading = true;
+    try {
+      const result = await window.quickBooksAutomationAPI.getScheduleStatus();
+      if (!result?.success) {
+        throw new Error(result?.message || 'Failed to load QuickBooks automation settings.');
+      }
+      quickBooksScheduleStatus = result.status || null;
+      renderQuickBooksScheduleStatus();
+    } catch (err) {
+      showStatus(document.getElementById('qb-settings-status'), 'error', err.message || 'Failed to load QuickBooks settings.');
+    } finally {
+      quickBooksScheduleLoading = false;
+    }
+  }
+
+  function renderQuickBooksScheduleStatus() {
+    const status = quickBooksScheduleStatus || {};
+    const workflows = status.workflows || {};
+    const enabledCount = Object.values(workflows).filter(workflow => workflow?.enabled).length;
+    const enabled = enabledCount > 0;
+    const timezone = status.timezone || 'America/New_York';
+    const statusText = enabled ? `${enabledCount} Workflow Schedule${enabledCount === 1 ? '' : 's'} Active` : 'Workflow Schedules Paused';
+    const badge = document.getElementById('qb-schedule-status-badge');
+    const hero = document.getElementById('qb-control-hero');
+    const latestAttempt = Array.isArray(status.logs) && status.logs.length ? status.logs[0] : status.lastWebhookAttempt;
+    const attemptsPanel = document.getElementById('qb-attempts-panel');
+    const attemptsBtn = document.getElementById('qb-toggle-attempts-btn');
+
+    hero.className = `qb-control-hero ${enabled ? 'active' : 'paused'}`;
+    ['main', 'retry1', 'retry2'].forEach(key => {
+      const workflow = workflows[key] || {};
+      const workflowEnabled = Boolean(workflow.enabled);
+      document.getElementById(`qb-schedule-${key}-enabled`).checked = Boolean(workflow.enabled);
+      document.getElementById(`qb-schedule-${key}-time`).value = workflow.runTime || (key === 'main' ? '01:00' : key === 'retry1' ? '06:00' : '10:00');
+      document.getElementById(`qb-schedule-${key}-next-run`).textContent = workflowEnabled
+        ? formatQuickBooksTimestamp(workflow.nextRunAt, timezone)
+        : 'No run scheduled';
+      const workflowCard = document.getElementById(`qb-workflow-${key}-card`);
+      const workflowBadge = document.getElementById(`qb-schedule-${key}-badge`);
+      workflowCard.classList.toggle('active', workflowEnabled);
+      workflowBadge.className = `qb-badge ${workflowEnabled ? 'green' : 'gray'}`;
+      workflowBadge.textContent = workflowEnabled ? 'Active' : 'Paused';
+    });
+    document.getElementById('qb-schedule-status-text').textContent = statusText;
+    document.getElementById('qb-schedule-toggle-hint').textContent = enabled
+      ? 'Each active workflow will call its own webhook once per day at its saved Eastern time.'
+      : 'All automatic workflow schedules are paused. Run Now remains available.';
+    badge.className = `qb-badge ${enabled ? 'green' : 'gray'}`;
+    badge.textContent = enabled ? 'Active' : 'Paused';
+
+    const latestAttemptEl = document.getElementById('qb-latest-attempt');
+    latestAttemptEl.className = latestAttempt
+      ? `log-entry ${latestAttempt.success ? 'success' : 'error'}`
+      : 'qb-empty';
+    latestAttemptEl.innerHTML = latestAttempt
+      ? renderQuickBooksAttempt(latestAttempt, timezone, true)
+      : 'No QuickBooks webhook attempts yet.';
+
+    const logs = Array.isArray(status.logs) ? status.logs : [];
+    document.getElementById('qb-attempt-list').innerHTML = logs.slice(1, 25).map(log => renderQuickBooksAttempt(log, timezone, false)).join('');
+    attemptsPanel.style.display = quickBooksAttemptsCollapsed ? 'none' : 'block';
+    attemptsBtn.textContent = quickBooksAttemptsCollapsed ? 'View Recent Attempts' : 'Hide Recent Attempts';
+  }
+
+  function previewQuickBooksScheduleToggle() {
+    const enabledCount = ['main', 'retry1', 'retry2'].filter(key => document.getElementById(`qb-schedule-${key}-enabled`).checked).length;
+    const enabled = enabledCount > 0;
+    const statusText = enabled ? `${enabledCount} Workflow Schedule${enabledCount === 1 ? '' : 's'} Active after save` : 'Workflow Schedules Paused after save';
+    const badge = document.getElementById('qb-schedule-status-badge');
+    const hero = document.getElementById('qb-control-hero');
+    hero.className = `qb-control-hero ${enabled ? 'active' : 'paused'}`;
+    document.getElementById('qb-schedule-status-text').textContent = statusText;
+    document.getElementById('qb-schedule-toggle-hint').textContent = enabled
+      ? 'Click Save Settings to activate the selected daily workflow schedules.'
+      : 'Click Save Settings to pause all automatic workflow schedules.';
+    badge.className = `qb-badge ${enabled ? 'yellow' : 'gray'}`;
+    badge.textContent = 'Unsaved';
+    ['main', 'retry1', 'retry2'].forEach(key => {
+      const workflowEnabled = document.getElementById(`qb-schedule-${key}-enabled`).checked;
+      const workflowCard = document.getElementById(`qb-workflow-${key}-card`);
+      const workflowBadge = document.getElementById(`qb-schedule-${key}-badge`);
+      workflowCard.classList.toggle('active', workflowEnabled);
+      workflowBadge.className = 'qb-badge yellow';
+      workflowBadge.textContent = workflowEnabled ? 'Active · Unsaved' : 'Paused · Unsaved';
+    });
+  }
+
+  function toggleQuickBooksAttempts() {
+    quickBooksAttemptsCollapsed = !quickBooksAttemptsCollapsed;
+    renderQuickBooksScheduleStatus();
+  }
+
+  function getQuickBooksOwnerEnvironment() {
+    return 'PRODUCTION';
+  }
+
+  async function loadQuickBooksNotificationOwner() {
+    const statusEl = document.getElementById('qb-owner-status');
+    document.getElementById('qb-current-owner-name').textContent = 'Loading...';
+    document.getElementById('qb-current-owner-id').textContent = 'Loading...';
+    try {
+      const result = await window.quickBooksAutomationAPI.getNotificationOwner({
+        environment: getQuickBooksOwnerEnvironment()
+      });
+      if (!result?.success) {
+        throw new Error(result?.message || 'Unable to load notification owner configuration.');
+      }
+      quickBooksOwnerStatus = result.owner || null;
+      renderQuickBooksNotificationOwner();
+    } catch (err) {
+      document.getElementById('qb-current-owner-name').textContent = 'Not configured';
+      document.getElementById('qb-current-owner-id').textContent = 'Unavailable';
+      showStatus(statusEl, 'error', err.message || 'Unable to load notification owner configuration.');
+    }
+  }
+
+  function renderQuickBooksNotificationOwner() {
+    const ownerName = quickBooksOwnerStatus?.ownerName || '';
+    const ownerClickUpId = quickBooksOwnerStatus?.ownerClickUpId || '';
+    document.getElementById('qb-current-owner-name').textContent = ownerName || 'Not configured';
+    document.getElementById('qb-current-owner-id').textContent = ownerClickUpId || 'Unavailable';
+    document.getElementById('qb-owner-name').value = quickBooksSelectedOwners.map(owner => owner.ownerName).join(', ');
+    document.getElementById('qb-owner-clickup-id').value = quickBooksSelectedOwners.map(owner => owner.ownerClickUpId).join(', ');
+    ensureQuickBooksOwnerSearchEnabled();
+  }
+
+  function ensureQuickBooksOwnerSearchEnabled() {
+    const input = document.getElementById('qb-owner-search-input');
+    if (!input) return;
+    input.disabled = false;
+    input.removeAttribute('disabled');
+    input.style.pointerEvents = 'auto';
+    input.style.userSelect = 'text';
+  }
+
+  async function preloadQuickBooksOwnerUsers() {
+    if (quickBooksOwnerUsersPreloading) return;
+    quickBooksOwnerUsersPreloading = true;
+    try {
+      await window.quickBooksAutomationAPI.searchClickUpUsers({ searchTerm: '' });
+    } catch (_) {
+      // Search itself will show the user-facing failure if the client searches later.
+    } finally {
+      quickBooksOwnerUsersPreloading = false;
+      ensureQuickBooksOwnerSearchEnabled();
+    }
+  }
+
+  function debounceQuickBooksOwnerSearch() {
+    clearTimeout(quickBooksOwnerSearchTimer);
+    quickBooksOwnerSearchTimer = setTimeout(searchQuickBooksOwnerUsers, 400);
+  }
+
+  async function searchQuickBooksOwnerUsers() {
+    ensureQuickBooksOwnerSearchEnabled();
+    const input = document.getElementById('qb-owner-search-input');
+    const resultsEl = document.getElementById('qb-owner-results');
+    const searchTerm = input.value.trim();
+    const requestId = ++quickBooksOwnerSearchRequestId;
+
+    if (searchTerm.length < 2) {
+      quickBooksOwnerSearchResults = [];
+      resultsEl.innerHTML = '<div class="qb-empty">Type at least 2 characters to search ClickUp users.</div>';
+      return;
+    }
+
+    resultsEl.innerHTML = '<div class="qb-empty">Searching ClickUp users...</div>';
+    try {
+      const result = await window.quickBooksAutomationAPI.searchClickUpUsers({ searchTerm });
+      if (requestId !== quickBooksOwnerSearchRequestId) return;
+      if (!result?.success) {
+        throw new Error(result?.message || 'Unable to load ClickUp users.');
+      }
+      quickBooksOwnerSearchResults = Array.isArray(result.users) ? result.users : [];
+      renderQuickBooksOwnerSearchResults();
+    } catch (err) {
+      if (requestId !== quickBooksOwnerSearchRequestId) return;
+      quickBooksOwnerSearchResults = [];
+      resultsEl.innerHTML = '<div class="qb-error-state">Unable to load ClickUp users.</div>';
+    }
+  }
+
+  function renderQuickBooksOwnerSearchResults() {
+    const resultsEl = document.getElementById('qb-owner-results');
+    if (!quickBooksOwnerSearchResults.length) {
+      resultsEl.innerHTML = '<div class="qb-empty">No ClickUp users found.</div>';
+      return;
+    }
+    resultsEl.innerHTML = quickBooksOwnerSearchResults.map((user, index) => {
+      const selectedIndex = quickBooksSelectedOwners.findIndex(owner => owner.ownerClickUpId === String(user.id));
+      const isSelected = selectedIndex >= 0;
+      return `
+      <div class="qb-user-result ${isSelected ? 'selected' : ''}">
+        <div>
+          <div class="qb-user-name">${escapeHtml(user.name || user.username || 'Unnamed User')}</div>
+          <div class="qb-user-meta">
+            ${escapeHtml(user.email || 'No email available')}<br>
+            ClickUp ID: ${escapeHtml(user.id || 'Unavailable')}
+          </div>
+        </div>
+        <div class="qb-link-row" style="justify-content: flex-end;">
+          <button class="action-btn secondary qb-link-btn" type="button" ${isSelected ? 'disabled' : ''} onclick="selectQuickBooksOwnerUser(${index})">
+            ${isSelected ? 'Selected' : 'Select'}
+          </button>
+          ${isSelected ? `<button class="action-btn secondary qb-link-btn" type="button" onclick="removeQuickBooksSelectedOwner(${selectedIndex})">Remove</button>` : ''}
+        </div>
+      </div>
+    `;
+    }).join('');
+  }
+
+  function selectQuickBooksOwnerUser(index) {
+    const user = quickBooksOwnerSearchResults[index];
+    if (!user?.id || !(user.name || user.username)) return;
+    const ownerClickUpId = String(user.id);
+    if (quickBooksSelectedOwners.some(owner => owner.ownerClickUpId === ownerClickUpId)) return;
+    quickBooksSelectedOwners = [...quickBooksSelectedOwners, {
+      ownerName: user.name || user.username,
+      ownerClickUpId
+    }];
+    renderQuickBooksNotificationOwner();
+    renderQuickBooksOwnerSearchResults();
+  }
+
+  function removeQuickBooksSelectedOwner(index) {
+    quickBooksSelectedOwners = quickBooksSelectedOwners.filter((_, ownerIndex) => ownerIndex !== index);
+    renderQuickBooksNotificationOwner();
+    renderQuickBooksOwnerSearchResults();
+  }
+
+  async function saveQuickBooksNotificationOwner() {
+    const statusEl = document.getElementById('qb-owner-status');
+    const saveBtn = document.getElementById('qb-save-owner-btn');
+    if (!quickBooksSelectedOwners.length) {
+      showStatus(statusEl, 'error', 'Select at least one ClickUp user before saving.');
+      return;
+    }
+
+    saveBtn.disabled = true;
+    showStatus(statusEl, 'info', 'Saving notification owner...');
+    try {
+      const result = await window.quickBooksAutomationAPI.saveNotificationOwner({
+        environment: getQuickBooksOwnerEnvironment(),
+        owners: quickBooksSelectedOwners,
+        ownerName: quickBooksSelectedOwners.map(owner => owner.ownerName).join(', '),
+        ownerClickUpId: quickBooksSelectedOwners.map(owner => owner.ownerClickUpId).join(', ')
+      });
+      if (!result?.success) {
+        throw new Error(result?.message || 'Unable to save notification owner configuration.');
+      }
+      quickBooksOwnerStatus = result.owner || quickBooksOwnerStatus;
+      renderQuickBooksNotificationOwner();
+      showStatus(statusEl, 'success', result.message || 'Notification owner updated successfully.');
+    } catch (err) {
+      showStatus(statusEl, 'error', err.message || 'Unable to save notification owner configuration.');
+    } finally {
+      saveBtn.disabled = false;
+    }
+  }
+
+  function renderQuickBooksAttempt(attempt, timezone, compact) {
+    const success = Boolean(attempt?.success);
+    const skipped = Boolean(attempt?.skipped);
+    const triggerType = String(attempt?.triggerType || 'unknown').replace(/_/g, ' ');
+    const statusLabel = skipped ? 'Skipped' : success ? 'Success' : 'Failed';
+    const httpStatus = attempt?.httpStatus ? `HTTP ${attempt.httpStatus}` : 'HTTP unavailable';
+    const workflowLabel = attempt?.workflowLabel || (attempt?.workflowKey === 'retry1' ? 'Retry 1' : attempt?.workflowKey === 'retry2' ? 'Retry 2' : 'Main Run');
+    const deliveryRetry = Number(attempt?.retryAttempt || 0) > 0 ? `Delivery attempt ${Number(attempt.retryAttempt) + 1}` : '';
+    const detail = attempt?.responseSummary || attempt?.errorSummary || attempt?.message || 'No additional details.';
+    const body = `
+      <div class="qb-attempt-title">${escapeHtml(workflowLabel)} — ${escapeHtml(statusLabel)} · ${escapeHtml(triggerType)} ${deliveryRetry ? `(${escapeHtml(deliveryRetry)})` : ''}</div>
+      <div class="qb-attempt-meta">
+        ${formatQuickBooksTimestamp(attempt?.timestamp, timezone)} | ${escapeHtml(httpStatus)}<br>
+        ${escapeHtml(detail)}
+      </div>
+    `;
+    if (compact) return body;
+    return `<div class="log-entry ${success ? 'success' : 'error'}">${body}</div>`;
+  }
+
+  async function saveQuickBooksScheduleSettings() {
+    const statusEl = document.getElementById('qb-settings-status');
+    const saveBtn = document.getElementById('qb-save-settings-btn');
+    const payload = {
+      workflows: Object.fromEntries(['main', 'retry1', 'retry2'].map(key => [key, {
+        enabled: document.getElementById(`qb-schedule-${key}-enabled`).checked,
+        runTime: document.getElementById(`qb-schedule-${key}-time`).value || (key === 'main' ? '01:00' : key === 'retry1' ? '06:00' : '10:00')
+      }]))
+    };
+    saveBtn.disabled = true;
+    showStatus(statusEl, 'info', 'Saving QuickBooks automation settings...');
+    try {
+      const result = await window.quickBooksAutomationAPI.saveScheduleSettings(payload);
+      if (!result?.success) {
+        throw new Error(result?.message || 'Failed to save settings.');
+      }
+      quickBooksScheduleStatus = result.status || null;
+      renderQuickBooksScheduleStatus();
+      const activeCount = Object.values(quickBooksScheduleStatus?.workflows || {}).filter(workflow => workflow?.enabled).length;
+      const savedStatus = activeCount ? `${activeCount} workflow schedule${activeCount === 1 ? '' : 's'} active.` : 'All workflow schedules are paused.';
+      showStatus(statusEl, 'success', `${result.message || 'QuickBooks automation settings saved.'} ${savedStatus}`);
+    } catch (err) {
+      showStatus(statusEl, 'error', err.message || 'Failed to save QuickBooks automation settings.');
+    } finally {
+      saveBtn.disabled = false;
+    }
+  }
+
+  async function runQuickBooksNow() {
+    const panel = document.getElementById('qb-run-now-confirm');
+    if (panel) panel.style.display = 'block';
+    ensureQuickBooksOwnerSearchEnabled();
+  }
+
+  function cancelQuickBooksRunNow() {
+    const panel = document.getElementById('qb-run-now-confirm');
+    if (panel) panel.style.display = 'none';
+    ensureQuickBooksOwnerSearchEnabled();
+  }
+
+  async function confirmQuickBooksRunNow(workflowKey) {
+    const panel = document.getElementById('qb-run-now-confirm');
+    if (panel) panel.style.display = 'none';
+    const statusEl = document.getElementById('qb-settings-status');
+    const runBtn = document.getElementById('qb-run-now-btn');
+    runBtn.disabled = true;
+    ensureQuickBooksOwnerSearchEnabled();
+    const workflowLabel = workflowKey === 'retry1' ? 'Retry 1' : workflowKey === 'retry2' ? 'Retry 2' : 'Main Run';
+    showStatus(statusEl, 'info', `Calling ${workflowLabel} production webhook...`);
+    try {
+      const result = await window.quickBooksAutomationAPI.runNow(workflowKey);
+      quickBooksScheduleStatus = result?.status || quickBooksScheduleStatus;
+      renderQuickBooksScheduleStatus();
+      ensureQuickBooksOwnerSearchEnabled();
+      if (!result?.success) {
+        throw new Error(result?.message || 'QuickBooks Run Now failed.');
+      }
+      showStatus(statusEl, 'success', result.message || 'QuickBooks Run Now started.');
+    } catch (err) {
+      showStatus(statusEl, 'error', err.message || 'QuickBooks Run Now failed.');
+    } finally {
+      runBtn.disabled = false;
+      ensureQuickBooksOwnerSearchEnabled();
+    }
+  }
+
+  function renderKv(label, value) {
+    return `
+      <div class="qb-kv">
+        <div class="qb-kv-label">${escapeHtml(label)}</div>
+        <div class="qb-kv-value">${escapeHtml(displayValue(value))}</div>
+      </div>
+    `;
+  }
+
+  function renderLinkKv(label, url) {
+    const value = String(url || '').trim();
+    return `
+      <div class="qb-kv">
+        <div class="qb-kv-label">${escapeHtml(label)}</div>
+        <div class="qb-kv-value">
+          ${value && value !== 'Unavailable'
+            ? `<a class="qb-link-inline" href="${escapeHtml(value)}" onclick="openQuickBooksLink('${encodeURIComponent(value)}'); return false;">${escapeHtml(value)}</a>`
+            : 'Unavailable'}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderTimestampKv(label, value, timezone) {
+    return `
+      <div class="qb-kv">
+        <div class="qb-kv-label">${escapeHtml(label)}</div>
+        <div class="qb-kv-value">${formatQuickBooksTimestamp(value, timezone)}</div>
+      </div>
+    `;
+  }
+
+  function renderRunCard(title, run, emptyText, timezone) {
+    if (!run) {
+      return `
+        <div class="qb-card">
+          <h4>${escapeHtml(title)}</h4>
+          <div class="qb-empty">${escapeHtml(emptyText)}</div>
+        </div>
+      `;
+    }
+    return `
+      <div class="qb-card">
+        <h4>${escapeHtml(title)}</h4>
+        <div class="qb-kv-grid">
+          ${renderTimestampKv(title.includes('Failed') ? 'Failed at' : 'Import timestamp', run.finishedAt || run.startedAt, timezone)}
+          ${renderKv('Run ID', run.runId)}
+          ${renderKv('Batch ID', run.batchId)}
+          ${title.includes('Successful') ? renderKv('Imported transaction count', displayNumber(run.importedTransactionCount)) : ''}
+          ${renderKv('Duration', formatDuration(run.durationSeconds))}
+          ${title.includes('Failed') ? renderKv('Failure stage', run.failureStage) : ''}
+          ${title.includes('Failed') ? renderKv('Short reason', run.failureReason) : ''}
+        </div>
+      </div>
+    `;
+  }
+
+  function renderMetric(label, value) {
+    return `
+      <div class="qb-metric">
+        <div class="qb-metric-value">${escapeHtml(displayNumber(value))}</div>
+        <div class="qb-metric-label">${escapeHtml(label)}</div>
+      </div>
+    `;
+  }
+
+  function renderQuickBooksImportSummary(summary = {}) {
+    return `
+      ${renderMetric('Staged', summary.staged)}
+      ${renderMetric('Imported', summary.imported)}
+      ${renderMetric('Duplicates', summary.duplicates)}
+      ${renderMetric('Errors', summary.errors)}
+    `;
+  }
+
+  function renderTransactionTable(result) {
+    const breakdown = Array.isArray(result)
+      ? { status: 'success', rows: result }
+      : (result || {});
+    const data = Array.isArray(breakdown.rows) ? breakdown.rows : [];
+    if (breakdown.status === 'deferred') {
+      return `
+        <div class="qb-loading-state">
+          <div class="qb-loading-label">Loading transaction results...</div>
+          <div class="qb-skeleton" style="width: 100%; height: 120px;"></div>
+        </div>
+      `;
+    }
+    if (breakdown.status === 'no_run_id') {
+      return '<div class="qb-empty">No completed QuickBooks Run ID was found for transaction processing results.</div>';
+    }
+    if (breakdown.status === 'no_records') {
+      return `<div class="qb-empty">${escapeHtml(breakdown.message || `No processing records were found for Run ID: ${breakdown.runId || 'Unavailable'}`)}</div>`;
+    }
+    if (breakdown.status === 'error') {
+      return `<div class="qb-error-state">Record Processing Logs could not load: ${escapeHtml(breakdown.message || 'Airtable request failed.')}</div>`;
+    }
+    return `
+      <div class="qb-table-wrap">
+        <table class="qb-table">
+          <thead>
+            <tr>
+              <th>Transaction Type</th>
+              <th>Total</th>
+              <th>Imported</th>
+              <th>Duplicates</th>
+              <th>Errors</th>
+              <th>Needs Review</th>
+              <th>Retry Queued</th>
+              <th>Skipped</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${data.map(row => `
+              <tr>
+                <td>${escapeHtml(row.label || row.type || 'Unknown')}</td>
+                <td>${escapeHtml(displayNumber(row.total))}</td>
+                <td>${escapeHtml(displayNumber(row.imported))}</td>
+                <td>${escapeHtml(displayNumber(row.duplicates))}</td>
+                <td>${escapeHtml(displayNumber(row.errors))}</td>
+                <td>${escapeHtml(displayNumber(row.needsReview))}</td>
+                <td>${escapeHtml(displayNumber(row.retryQueued))}</td>
+                <td>${escapeHtml(displayNumber(row.skipped))}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderRecentErrors(errors, timezone) {
+    if (!Array.isArray(errors) || errors.length === 0) {
+      return '<div class="qb-empty">No recent errors found for the latest full import run.</div>';
+    }
+    return `
+      <div class="qb-table-wrap qb-error-table-scroll">
+        <table class="qb-table">
+          <thead>
+            <tr>
+              <th>Transaction Type</th>
+              <th>Source #</th>
+              <th>Message</th>
+              <th>Timestamp</th>
+              <th>ClickUp</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${errors.map(error => `
+              <tr>
+                <td>${escapeHtml(error.transactionType || 'Unknown')}</td>
+                <td>${escapeHtml(error.sourceTransactionNumber || 'Unavailable')}</td>
+                <td>${escapeHtml(error.message || 'Unavailable')}</td>
+                <td>${formatQuickBooksTimestamp(error.timestamp, timezone)}</td>
+                <td>${error.clickUpUrl ? `<button class="action-btn secondary qb-link-btn" type="button" onclick="openQuickBooksLink('${encodeURIComponent(error.clickUpUrl)}')">Open</button>` : 'Unavailable'}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderQuickBooksLinks(links) {
+    if (!Array.isArray(links) || links.length === 0) {
+      return '<div class="qb-empty">No configured QuickBooks Automation links are available.</div>';
+    }
+    return `
+      <div class="qb-link-row">
+        ${links.map(link => `
+          <button class="action-btn secondary qb-link-btn" type="button" onclick="openQuickBooksLink('${encodeURIComponent(link.url)}')">
+            ${escapeHtml(link.label)}
+          </button>
+        `).join('')}
+      </div>
+    `;
+  }
+
+  async function openQuickBooksLink(url) {
+    try {
+      await window.quickBooksAutomationAPI.openExternal(decodeURIComponent(url));
+    } catch (err) {
+      console.error('Failed to open QuickBooks Automation link:', err);
+    }
+  }
+
+  function renderQuickBooksOverview(result, state = {}) {
+    const content = document.getElementById('qb-overview-content');
+    const badge = document.getElementById('qb-environment-badge');
+    const refreshed = document.getElementById('qb-last-refreshed');
+    const overview = result?.overview;
+
+    if (!overview) {
+      badge.className = 'qb-badge gray';
+      badge.textContent = 'Unknown';
+      content.innerHTML = `
+        <div class="qb-error-state">
+          ${escapeHtml(result?.message || 'QuickBooks Automation overview could not load.')}
+          <div style="margin-top: 10px;">
+            <button class="action-btn secondary qb-link-btn" type="button" onclick="refreshQuickBooksOverview()">Retry</button>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    const timezone = overview.timezone || 'Timezone unavailable';
+    const environment = overview.environment?.quickBooks || overview.environment?.selected || 'Unknown';
+    badge.className = `qb-badge ${quickBooksBadgeClass(environment)}`;
+    badge.textContent = environment;
+    refreshed.textContent = `Last refreshed: ${formatQuickBooksTimestamp(overview.generatedAt, timezone)}`;
+
+    const current = overview.currentStatus || {};
+    const selectedRun = overview.selectedRun || {};
+    const activeRunId = current.activeRunId && current.activeRunId !== 'Unavailable'
+      ? current.activeRunId
+      : '';
+    const preflight = overview.latestPreflight || {};
+    const summary = overview.latestImportSummary || {};
+    const refreshNotice = state.refreshing
+      ? '<div class="qb-refresh-notice">Updating data from Airtable... showing the last loaded overview until refresh completes.</div>'
+      : '';
+    const refreshError = state.refreshError
+      ? `<div class="qb-warning"><strong>Refresh failed:</strong> ${escapeHtml(state.refreshError)} Showing last loaded data.</div>`
+      : '';
+    const warnings = Array.isArray(overview.warnings) && overview.warnings.length > 0
+      ? `<div class="qb-warning"><strong>Partial data warning:</strong> ${escapeHtml(overview.warnings.slice(0, 3).join(' | '))}</div>`
+      : '';
+
+    content.innerHTML = `
+      ${refreshNotice}
+      ${refreshError}
+      ${warnings}
+      <div class="qb-section-grid">
+        ${renderQuickBooksRunSelector(overview)}
+
+        <div class="qb-card primary full">
+          <h4>Current Automation Status <span class="qb-badge ${quickBooksBadgeClass(current.status)}">${escapeHtml(current.status || 'Unknown')}</span></h4>
+          <div class="qb-kv-grid">
+            ${renderKv('Selected environment', current.selectedEnvironment || overview.environment?.selected || 'Unknown')}
+            ${renderKv('Automation state', current.status || 'Unknown')}
+            ${renderKv('Active Run ID', current.activeRunId || 'Unavailable')}
+            ${renderTimestampKv('Active since', activeRunId ? current.lockAcquiredAt : null, timezone)}
+            ${renderTimestampKv('Lock expires', activeRunId ? current.lockExpiresAt : null, timezone)}
+          </div>
+        </div>
+
+        <div class="qb-card full">
+          <h4>Selected Run Details <span class="qb-badge ${quickBooksBadgeClass(selectedRun.status)}">${escapeHtml(selectedRun.status || 'Unknown')}</span></h4>
+          <div class="qb-kv-grid">
+            ${renderKv('Execution', selectedRun.label || 'Unavailable')}
+            ${renderKv('Run type', selectedRun.runType || 'Unknown')}
+            ${renderKv('Run ID', selectedRun.runId || 'Unavailable')}
+            ${renderKv('Batch ID', selectedRun.batchId || 'Unavailable')}
+            ${renderTimestampKv('Started at', selectedRun.startedAt, timezone)}
+            ${renderTimestampKv('Finished at', selectedRun.finishedAt, timezone)}
+            ${renderKv('Duration', formatDuration(selectedRun.durationSeconds))}
+            <div class="qb-kv">
+              <div class="qb-kv-label">Imported records</div>
+              <div id="qb-selected-run-imported" class="qb-kv-value">${escapeHtml(displayNumber(summary.imported))}</div>
+            </div>
+            ${selectedRun.status === 'Failed' ? renderKv('Failure stage', selectedRun.failureStage || 'Unavailable') : ''}
+            ${selectedRun.status === 'Failed' ? renderKv('Failure reason', selectedRun.failureReason || 'Unavailable') : ''}
+          </div>
+        </div>
+
+        <div class="qb-card full">
+          <h4>Latest Preflight <span class="qb-badge ${quickBooksBadgeClass(preflight.status)}">${escapeHtml(preflight.status || 'Unknown')}</span></h4>
+          <div class="qb-kv-grid">
+            ${renderTimestampKv('Timestamp', preflight.timestamp, timezone)}
+            ${renderKv('Source data changed', preflight.sourceDataChanged || 'Unknown')}
+            ${renderKv('Failure Reason', preflight.reason || 'Unavailable')}
+            ${renderLinkKv('ClickUp Task', preflight.clickUpTaskLink)}
+          </div>
+        </div>
+
+        <div class="qb-card full">
+          <h4>Latest Import Summary</h4>
+          <div id="qb-import-summary" class="qb-metrics">
+            ${renderQuickBooksImportSummary(summary)}
+          </div>
+        </div>
+
+        <div class="qb-card full">
+          <h4>Results By Transaction Type</h4>
+          <div id="qb-processing-results">
+            ${renderTransactionTable(overview.processingBreakdown || overview.resultsByTransactionType)}
+          </div>
+        </div>
+
+        <div class="qb-card full">
+          <h4>Recent Errors</h4>
+          ${renderRecentErrors(overview.recentErrors, timezone)}
+        </div>
+
+        <div class="qb-card full">
+          <h4>Important Links</h4>
+          ${renderQuickBooksLinks(overview.links)}
+        </div>
+      </div>
+    `;
+  }
+
   function getDayName(day) {
     const days = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
     return days[day];
@@ -1098,6 +3155,8 @@
 
   function clearAllStatuses() {
     hideStatus(document.getElementById('scheduled-status'));
+    hideStatus(document.getElementById('qb-settings-status'));
+    hideStatus(document.getElementById('qb-owner-status'));
   }
 
   function showStatus(element, type, message) {

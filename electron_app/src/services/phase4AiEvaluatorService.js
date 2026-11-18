@@ -1,4 +1,5 @@
 const axios = require('axios');
+const crypto = require('crypto');
 const { retryWithBackoff } = require('../utils/retry');
 
 function normalizeText(value) {
@@ -27,6 +28,14 @@ function extractJsonObject(text) {
   const match = String(text || '').match(/\{[\s\S]*\}/);
   if (!match) return null;
   return tryParseJson(match[0]);
+}
+
+function readParsedText(parsed = {}, keys = []) {
+  for (const key of keys) {
+    const value = normalizeText(parsed?.[key]);
+    if (value) return value;
+  }
+  return '';
 }
 
 function isPromptCacheUnsupported(error) {
@@ -63,12 +72,101 @@ function normalizeTextArray(values = [], maxItems = 500) {
   return out;
 }
 
+function cleanupFitmentApplicationText(value) {
+  return normalizeText(value)
+    .replace(/^(?:fits\b\s*)+/i, '')
+    .replace(/[.;,\s]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function normalizeFitmentRewriteOutput(value) {
+  const normalized = normalizeText(value)
+    .replace(/\r/g, '\n')
+    .replace(/\.\s+(?=\d{4}(?:-\d{4})?\b)/g, ';\n')
+    .replace(/\n+/g, '\n');
+
+  if (!normalized) return '';
+
+  const applications = normalized
+    .split(/(?:\s*;\s*|\n+)/)
+    .map(item => cleanupFitmentApplicationText(item))
+    .filter(Boolean);
+
+  if (applications.length === 0) {
+    const single = cleanupFitmentApplicationText(normalized);
+    return single ? `Fits ${single}` : '';
+  }
+
+  return [`Fits ${applications[0]}`, ...applications.slice(1)].join('; ');
+}
+
+const PHASE74_TITLE_RESPONSE_FORMAT = Object.freeze({
+  type: 'json_schema',
+  json_schema: {
+    name: 'phase74_title_description_output',
+    strict: true,
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: [
+        'generatedTitle',
+        'generatedDescription',
+        'shortDescription',
+        'reasoningSummary',
+        'titleReviewStatus',
+        'titleReviewReason',
+        'titleReviewNotes',
+        'categoryPriorityDetails'
+      ],
+      properties: {
+        generatedTitle: { type: 'string' },
+        generatedDescription: { type: 'string' },
+        shortDescription: { type: 'string' },
+        reasoningSummary: { type: 'string' },
+        titleReviewStatus: {
+          type: 'string',
+          enum: ['Completed', 'Needs Review', 'Skipped - Manual Override']
+        },
+        titleReviewReason: { type: 'string' },
+        titleReviewNotes: { type: 'string' },
+        categoryPriorityDetails: {
+          type: 'array',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['detail', 'verified', 'source', 'evidence'],
+            properties: {
+              detail: { type: 'string' },
+              verified: { type: 'boolean' },
+              source: { type: ['string', 'null'] },
+              evidence: { type: ['string', 'null'] }
+            }
+          }
+        }
+      }
+    }
+  }
+});
+
+function phase74TitleResponseFormat({ titleSegmentsAreCanonical = false } = {}) {
+  const responseFormat = JSON.parse(JSON.stringify(PHASE74_TITLE_RESPONSE_FORMAT));
+  if (titleSegmentsAreCanonical) {
+    responseFormat.json_schema.schema.required = responseFormat.json_schema.schema.required
+      .filter(key => key !== 'generatedTitle');
+    delete responseFormat.json_schema.schema.properties.generatedTitle;
+  }
+  return responseFormat;
+}
+
+const { EVIDENCE_POLICY } = require('./titleOptimizationEvidencePolicy');
+
 class Phase4AiEvaluatorService {
   static sharedFieldResolutionCache = new Map();
 
   constructor(config = {}) {
     this.apiKey = normalizeText(config.apiKey);
-    this.model = normalizeText(config.model || 'gpt-5.4-nano');
+    this.model = normalizeText(config.model || 'gpt-5.1');
     this.baseUrl = normalizeText(config.baseUrl || 'https://api.openai.com/v1');
     this.timeoutMs = Number(config.timeoutMs || 45000);
     this.webSearchTimeoutMs = Math.max(
@@ -79,6 +177,11 @@ class Phase4AiEvaluatorService {
     this.baseDelayMs = Number(config.baseDelayMs || 700);
     this.promptCacheKey = normalizeText(config.promptCacheKey || '');
     this.promptCacheEnabled = config.promptCacheEnabled !== false;
+    this.logPhase74AiPayload =
+      config.logPhase74AiPayload === true ||
+      String(process.env.PHASE74_LOG_AI_PAYLOAD || '').trim().toLowerCase() === 'true';
+    this.onPhase74Request = typeof config.onPhase74Request === 'function' ? config.onPhase74Request : null;
+    this.phase74RequestSequence = 0;
     this.lowConfidenceThreshold = clampConfidence(
       Number.isFinite(Number(config.lowConfidenceThreshold))
         ? Number(config.lowConfidenceThreshold)
@@ -88,7 +191,7 @@ class Phase4AiEvaluatorService {
       config.webSearchEnabled !== false &&
       String(process.env.PHASE4_WEB_SEARCH_ENABLED || 'true').trim().toLowerCase() !== 'false';
     this.webSearchModel = normalizeText(
-      config.webSearchModel || process.env.PHASE4_WEB_SEARCH_MODEL || this.model || 'gpt-5.4-nano'
+      config.webSearchModel || process.env.PHASE4_WEB_SEARCH_MODEL || this.model || 'gpt-5.1'
     );
     this.webSearchAllowedDomains = Array.isArray(config.webSearchAllowedDomains) && config.webSearchAllowedDomains.length > 0
       ? config.webSearchAllowedDomains.map(value => normalizeText(value)).filter(Boolean)
@@ -135,7 +238,9 @@ class Phase4AiEvaluatorService {
       listingItemSpecifics: normalizeText(payload.listingItemSpecifics),
       listingItemSpecificsAllCValuesRelevantToItem: normalizeText(
         payload.listingItemSpecificsAllCValuesRelevantToItem
-      )
+      ),
+      fieldInstructions: normalizeText(payload.fieldInstructions),
+      webEvidence: normalizeText(payload.webEvidence)
     };
   }
 
@@ -154,7 +259,9 @@ class Phase4AiEvaluatorService {
       listingItemSpecifics: normalizeText(promptInput.listingItemSpecifics),
       listingItemSpecificsAllCValuesRelevantToItem: normalizeText(
         promptInput.listingItemSpecificsAllCValuesRelevantToItem
-      )
+      ),
+      fieldInstructions: normalizeText(promptInput.fieldInstructions),
+      webEvidence: normalizeText(promptInput.webEvidence)
     });
   }
 
@@ -293,6 +400,7 @@ class Phase4AiEvaluatorService {
                 'Resolve multiple item-specific fields for one automotive part using allowed web_search domains only.',
                 `Allowed domains: ${this.webSearchAllowedDomains.join(', ')}.`,
                 'Do not guess.',
+                'Use only the provided evidence for each field (masterPartsData, listingTitle, listingDescription, listingConditionsAndOptions, listingItemSpecifics, listingItemSpecificsAllCValuesRelevantToItem, fieldInstructions, allowedValues, webEvidence).',
                 'For each requested field, if evidence is weak/missing/conflicting, return empty value and low confidence.',
                 'If allowedValues for a field is non-empty, value must exactly match one allowed value.',
                 'Output exact JSON shape: {"results":[{"fieldName":"string","value":"string_or_empty","confidence":0,"reason":"short_reason"}]}'
@@ -450,6 +558,7 @@ class Phase4AiEvaluatorService {
                   `Allowed domains: ${this.webSearchAllowedDomains.join(', ')}.`,
                   'Do not guess.',
                   'Each result must be evidence-based for that exact item.',
+                  'Use only each item input evidence (masterPartsData, listingTitle, listingDescription, listingConditionsAndOptions, listingItemSpecifics, listingItemSpecificsAllCValuesRelevantToItem, fieldInstructions, allowedValues, webEvidence).',
                   'If evidence is weak/missing/conflicting, return empty value and low confidence.',
                   'If allowedValues is non-empty, value must exactly match one allowed value.',
                   'Output exact JSON shape: {"results":[{"requestId":"string","value":"string_or_empty","confidence":0,"reason":"short_reason"}]}'
@@ -710,7 +819,7 @@ class Phase4AiEvaluatorService {
               'Return only valid JSON.',
               'Resolve multiple item-specific fields for multiple IPNs.',
               'Never guess.',
-              'Use only each item input evidence (masterPartsData, listingTitle, listingDescription, listingConditionsAndOptions, listingItemSpecifics, listingItemSpecificsAllCValuesRelevantToItem, allowedValues).',
+              'Use only each item input evidence (masterPartsData, listingTitle, listingDescription, listingConditionsAndOptions, listingItemSpecifics, listingItemSpecificsAllCValuesRelevantToItem, fieldInstructions, allowedValues, webEvidence).',
               'If evidence is weak or missing, return empty value and low confidence.',
               'If allowedValues is non-empty, value must exactly match one allowed value.',
               'Output exact JSON shape: {"results":[{"requestId":"string","value":"string_or_empty","confidence":0,"reason":"short_reason"}]}'
@@ -1017,12 +1126,27 @@ class Phase4AiEvaluatorService {
         {
           role: 'system',
           content:
-            'Return only JSON. Rewrite compatibility text into concise buyer-friendly wording. Preserve meaning, avoid verbatim copying, avoid unsupported assumptions, and do not add marketing fluff.'
+            [
+              'Return only JSON.',
+              'Rewrite compatibility text into concise buyer-friendly wording.',
+              'Preserve meaning, avoid verbatim copying, avoid unsupported assumptions, and do not add marketing fluff.',
+              'Use this exact front-loaded format for each fitment entry:',
+              'Fits [Year or Year-Range] [Make] [Model] [Part] [Side/Detail]; [Year or Year-Range] [Make] [Model] [Part] [Side/Detail]; etc.',
+              'Each semicolon-separated application should use the year, make, model, part, and detail values supported by the source text.',
+              'Put Fits only at the start of the first entry.',
+              'Do not repeat Fits after semicolons.',
+              'Separate multiple applications with semicolons and a single space after each semicolon.',
+              'Do not use bullets or introductory text.'
+            ].join(' ')
         },
         {
           role: 'user',
           content: JSON.stringify({
             task: 'phase6_fitment_rewrite',
+            formatRequirement:
+              'Fits [Year or Year-Range] [Make] [Model] [Part] [Side/Detail]; [Year or Year-Range] [Make] [Model] [Part] [Side/Detail]; etc.',
+            entryVariation:
+              'Each entry should reflect the source text exactly and may or may not share values with other entries.',
             expectedOutput: {
               fitment: 'rewritten_text_only'
             },
@@ -1065,7 +1189,9 @@ class Phase4AiEvaluatorService {
       response?.data?.choices?.[0]?.message?.content || ''
     ).trim();
     const parsed = extractJsonObject(content) || {};
-    const fitment = normalizeText(parsed.fitment || parsed.value || parsed.rewrittenFitment || '');
+    const fitment = normalizeFitmentRewriteOutput(
+      parsed.fitment || parsed.value || parsed.rewrittenFitment || ''
+    );
 
     return {
       fitment
@@ -1073,120 +1199,99 @@ class Phase4AiEvaluatorService {
   }
 
   async generateTitleAndDescription(payload = {}) {
-    const customTitlePrompt = normalizeText(
-      payload.phase74TitleRulesPrompt || payload.customTitlePrompt || process.env.PHASE74_TITLE_RULES_PROMPT || ''
+    const uiTitleRulesPrompt = normalizeText(
+      payload.phase74TitleRulesPrompt || ''
     );
+    if (!uiTitleRulesPrompt) {
+      throw new Error('Phase 7.4 title rules prompt is required. Paste and save the client-approved prompt in the UI.');
+    }
     const promptInput = {
       ipn: normalizeText(payload.ipn),
+      customLabelSku: normalizeText(payload.customLabelSku || payload.sku),
       categoryContext: payload.categoryContext || {},
       conditionsAndOptions: normalizeText(payload.conditionsAndOptions),
       condition: normalizeText(payload.condition),
       conditionNote: normalizeText(payload.conditionNote),
       itemSpecifics: payload.itemSpecifics || {},
-      partFitment: normalizeText(payload.partFitment),
+      donorVehicle: payload.donorVehicle || {},
       currentTitle: normalizeText(payload.currentTitle),
       currentLegacyTitle: normalizeText(payload.currentLegacyTitle),
-      existingTitles: normalizeTextArray(payload.existingTitles),
+      titleEvidence: {
+        currentTitle: normalizeText(payload.currentTitle),
+        currentLegacyTitle: normalizeText(payload.currentLegacyTitle),
+        donorVehicle: payload.donorVehicle || {},
+        itemSpecifics: payload.itemSpecifics || {},
+        conditionsAndOptions: normalizeText(payload.conditionsAndOptions),
+        categoryContext: payload.categoryContext || {}
+      },
+      descriptionContext: {
+        partFitment: normalizeText(payload.partFitment)
+      },
       requiredTitleLength: { min: 65, max: 80 }
     };
 
-    const defaultTitleRulesPrompt = [
-      'eBay Title Rules Prompt',
-      'Master Instructions - Follow Exactly',
-      '1) Required title structure:',
-      '[YEAR RANGE] [MAKE] [MODEL] [PART] [SIDE] [KEY DETAIL] OEM',
-      '2) Title constraints:',
-      '- Title length must be 65 to 80 characters.',
-      '- Title must end with OEM.',
-      '- OEM must appear once only, and only at the end.',
-      '- Keep title clean, natural, and human-readable.',
-      '- No keyword stuffing.',
-      '3) Never change or remove:',
-      '- Year must remain present after processing.',
-      '- Make must not be changed.',
-      '- Model must not be changed.',
-      '4) Year handling:',
-      '- Convert 2-digit ranges to 4-digit ranges (05-07 => 2005-2007, 13-19 => 2013-2019).',
-      '- If year is missing, do not guess. Leave unchanged or flag for review in reasoningSummary.',
-      '5) Title cleaning:',
-      '- Remove SKU/stock numbers (especially suffix-like IDs).',
-      '- Remove OEM Part text and Used Auto text.',
-      '- Remove extra uses of Part.',
-      '- Keep exactly one OEM at end.',
-      '6) Side standardization (mandatory):',
-      '- Driver side => Driver Left LH',
-      '- Passenger side => Passenger Right RH',
-      '7) SEO part name replacements (mandatory when applicable):',
-      '- Accelerator Parts => Gas Pedal or Accelerator Pedal',
-      '- Anti-Lock Brake Part => ABS Module or ABS Pump or Hydraulic Unit',
-      '- Inside Mirror => Rear View Mirror',
-      '- Throttle Valve Assembly => Throttle Body',
-      '- Fuel Vapor Canister => EVAP Charcoal Canister',
-      '- Audio Equipment Radio => Radio',
-      '- Chassis ECM (590) => choose best single fit: ECM or ECU or PCM',
-      '- Never stack duplicate synonyms.',
-      '8) Extra optimization:',
-      '- Optionally add Tested or OEM Tested when relevant.',
-      '- Keep wording readable and non-spammy.',
-      '9) No duplicate titles (hard rule):',
-      '- Title must be unique against provided existingTitles.',
-      '- If duplicate, apply controlled variation only:',
-      '  * use approved part wording swap (for example ABS Pump <-> ABS Module)',
-      '  * add/remove one small descriptor (for example w/ Motor, Assembly, Unit)',
-      '  * slightly reposition one descriptor',
-      '- Never alter year/make/model for uniqueness.',
-      '10) Length control:',
-      '- If too long, trim extra descriptors.',
-      '- If too short, add relevant detail like Tested, Assembly, or Unit.',
-      '11) Final checks before output:',
-      '- Year present or flagged.',
-      '- Make unchanged.',
-      '- Model unchanged.',
-      '- No SKU/junk text.',
-      '- Side format standardized if side exists.',
-      '- SEO replacements applied where relevant.',
-      '- Ends with OEM once only.',
-      '- 65-80 chars.',
-      '- Clean/readable.',
-      '- Unique against existingTitles.'
-    ].join('\n');
+    const titleRulesPrompt = uiTitleRulesPrompt;
+
+    const promptKeySource = titleRulesPrompt;
+    const promptDigest = crypto
+      .createHash('sha256')
+      .update(promptKeySource, 'utf8')
+      .digest('hex')
+      .slice(0, 16);
 
     const requestBody = {
       model: this.model,
-      temperature: 0.2,
-      response_format: { type: 'json_object' },
+      temperature: 0,
+      response_format: phase74TitleResponseFormat(),
       messages: [
         {
           role: 'system',
           content: [
             'Return only valid JSON.',
             'Generate an optimized eBay title and buyer-visible description from provided structured listing data.',
+            'The UI-provided titleRulesPrompt is the sole source for title wording, ordering, terminology, length, flagging, duplicate, idempotency, and special-category rules.',
+            'Do not apply any other title policy beyond the UI-provided titleRulesPrompt and these JSON/source-boundary instructions.',
             'Do not invent facts or compatibility claims.',
             'Do not include HTML.',
-            'Description must still be generated even when some optional item specifics are blank.'
+            'Use only fields included in input and follow the source hierarchy inside titleRulesPrompt exactly.',
+            'Part Fitment is allowed as verified title evidence when supplied in input.titleEvidence or source-resolved title evidence.',
+            'Do not invent facts or compatibility claims beyond the supplied evidence.',
+            'Description must still be generated even when some optional item specifics are blank.',
+            'Return exactly these top-level keys and no others: generatedTitle, generatedDescription, shortDescription, reasoningSummary, titleReviewStatus, titleReviewReason, titleReviewNotes.',
+            'Treat titleRulesPrompt as title policy only; ignore any instruction that changes the required JSON keys or asks for title-only output.',
+            'If title rules require flagging/manual review, keep the best safe title per the rules and put the manual-review reason in reasoningSummary.'
           ].join(' ')
         },
         {
           role: 'user',
           content: JSON.stringify({
             task: 'phase74_title_description_generation_v2',
-            titleRulesPrompt: customTitlePrompt || defaultTitleRulesPrompt,
+            titleRulesPrompt,
             requirements: [
-              'Use Item Specifics - All C values and itemSpecifics as the primary title/description evidence.',
-              'Use fitment only as supporting context when present.',
+              'Use the UI-provided titleRulesPrompt as the sole source for title optimization rules.',
+              'Use currentTitle/currentLegacyTitle, Item Specifics - All C values, itemSpecifics, donorVehicle, conditionsAndOptions, categoryContext, customLabelSku, condition, and conditionNote only as supplied input evidence.',
+              'Resolve source conflicts using the source hierarchy in titleRulesPrompt.',
+              'Use titleEvidence as the title evidence bundle.',
+              'Use descriptionContext.partFitment for descriptions, and use title-authorized fitment evidence only when it is present in titleEvidence/source-resolved title evidence.',
               'Keep description practical and buyer-readable.',
-              'If a strict rule cannot be fully satisfied due to missing source data, explain briefly in reasoningSummary.'
+              'Return exact JSON keys: generatedTitle, generatedDescription, shortDescription, reasoningSummary, titleReviewStatus, titleReviewReason, titleReviewNotes.',
+              'Do not rename the output keys.',
+              'Treat titleRulesPrompt as title policy only, not as the response schema.',
+              'Ignore any titleRulesPrompt output-format section that asks for keys other than generatedTitle/generatedDescription/shortDescription/reasoningSummary/titleReviewStatus/titleReviewReason/titleReviewNotes.',
+              'Always generate generatedDescription as plain text using the confirmed listing data, even when the title rules prompt only discusses title format.',
+              'Set titleReviewStatus to exactly one of: Completed, Needs Review, Skipped - Manual Override.',
+              'Set titleReviewReason to a short machine-friendly reason from titleRulesPrompt when possible, such as completed, missing_year, unknown_make, unmapped_model, multi_year_range, uncertain_side, uncertain_part, missing_engine_fitment, transmission_code_unverified, conflicting_source_data, title_too_long_fitment_risk, proposed_title_degrade, duplicate_unresolved, or manual_override.',
+              'Set titleReviewNotes to a short buyer-invisible explanation for the manual review queue.',
+              'If a strict rule cannot be fully satisfied due to missing source data, do not guess; preserve the safest title wording and explain the manual-review flag briefly in reasoningSummary and titleReviewNotes.'
             ],
             expectedOutput: {
               generatedTitle: 'string',
               generatedDescription: 'string',
               shortDescription: 'string_optional',
               reasoningSummary: 'string_short',
-              validation: {
-                titleLength: 'number',
-                uniqueAgainstProvidedTitles: 'boolean',
-                endsWithOemOnce: 'boolean'
-              }
+              titleReviewStatus: 'Completed|Needs Review|Skipped - Manual Override',
+              titleReviewReason: 'string_short',
+              titleReviewNotes: 'string_short'
             },
             input: promptInput
           })
@@ -1196,7 +1301,13 @@ class Phase4AiEvaluatorService {
 
     const shouldUsePromptCache = this.promptCacheEnabled && this.promptCacheKey;
     if (shouldUsePromptCache) {
-      requestBody.prompt_cache_key = this.promptCacheKey;
+      requestBody.prompt_cache_key = `${this.promptCacheKey}:${promptDigest}`;
+    }
+
+    if (this.logPhase74AiPayload) {
+      console.log(
+        `[Phase7.4 AI Payload] ipn='${promptInput.ipn || ''}'\n${JSON.stringify(requestBody, null, 2)}`
+      );
     }
 
     let response;
@@ -1227,15 +1338,713 @@ class Phase4AiEvaluatorService {
       response?.data?.choices?.[0]?.message?.content || ''
     ).trim();
     const parsed = extractJsonObject(content) || {};
-    const generatedTitle = normalizeText(parsed.generatedTitle || parsed.title || parsed.optimizedTitle);
-    const generatedDescription = normalizeText(
-      parsed.generatedDescription || parsed.description || parsed.aiDescription
+    const generatedTitle = readParsedText(parsed, ['generatedTitle', 'title', 'optimizedTitle']);
+    const generatedDescription = readParsedText(parsed, ['generatedDescription', 'description', 'aiDescription']);
+    const titleReviewStatus = readParsedText(parsed, ['titleReviewStatus', 'reviewStatus']);
+    const titleReviewReason = readParsedText(parsed, ['titleReviewReason', 'reviewReason']);
+    const titleReviewNotes = readParsedText(parsed, ['titleReviewNotes', 'reviewNotes']);
+    const recognizedKeys = Object.keys(parsed).filter(key =>
+      [
+        'generatedTitle',
+        'title',
+        'optimizedTitle',
+        'generatedDescription',
+        'description',
+        'aiDescription',
+        'shortDescription',
+        'reasoningSummary',
+        'titleReviewStatus',
+        'reviewStatus',
+        'titleReviewReason',
+        'reviewReason',
+        'titleReviewNotes',
+        'reviewNotes',
+        'titleAction',
+        'categoryPriorityDetails'
+      ].includes(key)
     );
     return {
       generatedTitle,
       generatedDescription,
       shortDescription: normalizeText(parsed.shortDescription),
-      reasoningSummary: normalizeText(parsed.reasoningSummary)
+      reasoningSummary: normalizeText(parsed.reasoningSummary),
+      titleReviewStatus,
+      titleReviewReason,
+      titleReviewNotes,
+      categoryPriorityDetails: Array.isArray(parsed.categoryPriorityDetails) ? parsed.categoryPriorityDetails.map(item => ({
+        detail: normalizeText(item?.detail),
+        verified: item?.verified === true,
+        source: item?.source == null ? null : normalizeText(item.source),
+        evidence: item?.evidence == null ? null : normalizeText(item.evidence)
+      })) : [],
+      rawContent: content,
+      parsedKeys: Object.keys(parsed),
+      recognizedKeys
+    };
+  }
+
+  async postPhase74Logged(kind, listing, requestBody) {
+    const attemptId = `${process.pid}-${Date.now()}-${++this.phase74RequestSequence}`;
+    const emit = entry => this.onPhase74Request?.({ attemptId, kind, listing, ...entry });
+    emit({ event: 'request', requestBody });
+    try {
+      const response = await this.client.post('/chat/completions', requestBody);
+      emit({ event: 'response', responseBody: response?.data || null });
+      return response;
+    } catch (error) {
+      emit({ event: 'error', error: {
+        message: String(error?.message || 'AI request failed').slice(0, 500),
+        status: error?.response?.status || null
+      } });
+      throw error;
+    }
+  }
+
+  async reviewTitleFitment(input = {}) {
+    const systemMessage = [
+      'You independently review an automotive listing title against supplied fitment evidence.',
+      'Judge the exact final title, not the generator reasoning or its review status. Use only supplied evidence.',
+      ...EVIDENCE_POLICY,
+      'Check the final title against applicableTitleRules as well as the source evidence. The selected title structure, authoritative prefix replacement, restricted terms, and active system rules remain binding; do not PASS a material rule violation.',
+      'Check the advertised vehicle, complete year coverage, and every material fitment condition.',
+      'The current title\'s single year is not a ceiling on a supported fitment range. Adding years cited by matching, compatible Part Fitment rows is not by itself an identity conflict. Evaluate the truth of the stated application and preservation of verified advertised coverage separately from additional compatible applications.',
+      'Check the generator vehicleDecision against the existing advertised title and eligible rows. Another compatible model in Part Fitment must not silently replace the advertised model. If the selected source IDs do not identify eligible rows or the advertised identity cannot be supported, return REVIEW.',
+      'Before assessing row coverage, identify the vehicle advertised in currentTitle even when it has no Fits phrase or a year/model appears elsewhere. Compare that identity with finalTitle and vehicleDecision. A compatibility row for a different make or model is not permission to switch the advertised product. If the advertised identity is ambiguous, explain that and return REVIEW; never silently choose a different compatible vehicle.',
+      'Assess EVERY selected fitment row separately using its supplied startYear, endYear, and evidence. For each row, state its material conditions or none, whether the final title accurately covers that row, and why. Use the variant evidence within a grouped row rather than treating its combined text as one unrestricted application.',
+      'List each independently narrowing condition in the row assessment before deciding titleCoverage. Do not let one condition substitute for another: a trim does not imply a body style, and a generic product name does not imply a specific button count or function. If a condition is omitted, decide whether that omission broadens the advertised application; request correction when it does.',
+      'Do not treat an advertised model as interchangeable with a longer model name that merely contains it as a prefix; require explicit supplied evidence for that identity.',
+      'A title-level condition must not be projected onto years or variants whose rows do not support it. Conversely, do not omit a row-specific restriction so the title appears universally compatible. Check both false inclusions and false exclusions.',
+      'For every qualifier stated in finalTitle, test its scope against EACH selected year and variant, including rows where the qualifier is absent. A VIN, build-date, trim, or equipment condition supported by one row is not automatically true for the whole title year range. Mark the other row OVERAPPLIED when the title makes that restricted condition appear to cover it. Do not PASS merely because every word appears somewhere in the combined fitment evidence.',
+      'Compare the current title and other trusted evidence for material details lost by the final title. A supported displacement, market, body style, or equipment restriction takes priority over an optional part number or filler when space is tight.',
+      'Compare donor notes with product identity and placement using sourcePriority and sourceEvidence. A specific contrary part/location claim needs a hierarchy-based resolution or REVIEW; a broad category or duplicate derived value is not an equal-authority contradiction. Explain the decisive sources.',
+      'Report productIdentityAssessment separately from vehicle identity and qualifier scope. Use SUPPORTED when the actual part and placement are established under the configured source hierarchy, CONFLICT for an unresolved material disagreement, or UNCLEAR when identity cannot be established. PASS requires SUPPORTED.',
+      'Pay particular attention when a condition applies to only some years or variants. A title must not apply that condition to other years, or omit it so restricted years appear unrestricted.',
+      'Conditions can include VIN, build origin or date, engine, transmission, trim, body style, drivetrain, side, placement, and included or excluded features. These are examples, not an exhaustive list.',
+      'Do not assume that a row without a restriction establishes unrestricted compatibility for another row. Do not accept a title that is made to look safe by simply removing a material condition.',
+      'Inspect additional eligible rows for missing years or material conditions, but do not treat an alternate trim or compatible variant as an automatic conflict.',
+      'Other trusted listing evidence may support a product qualifier absent from the fitment rows. Do not use it to broaden fitment years or override a row-specific restriction.',
+      'Return materialOmissions listing every verified material restriction absent from the final title without an accurate configured equivalent. Return unsupportedClaims listing unsupported or overapplied title claims. Both arrays must be empty for PASS. Do not describe omission of a material restriction as conservative: removing a restriction broadens the apparent application. Include a concise actionable correction in reason for REVIEW, and cite the source that makes it necessary.',
+      'Return PASS only if every selected row assessment is ACCURATE and the exact title truthfully represents the advertised application without broadening, over-restricting, or contradicting a material condition. Cite every selected row ID for PASS.',
+      'In the PASS reason, name the advertised make/model and explain why it matches the final make/model; for multiple selected rows, explain why title-level qualifiers remain accurate across their full year range. If you cannot explain either, return REVIEW.',
+      'Set advertisedIdentityAssessment to SUPPORTED only when the final vehicle is the advertised vehicle and its identity is supported by the supplied evidence; otherwise use CHANGED or UNCLEAR. Set qualifierScopeAssessment to ACCURATE only when every title-level restriction applies to all years and variants that the title appears to cover; otherwise use INACCURATE or UNCLEAR. PASS requires SUPPORTED and ACCURATE.',
+      'Return REVIEW with a specific explanation and relevant row IDs when a material claim is wrong, unsupported, missing, or cannot be expressed safely. Uncertainty is REVIEW.',
+      'You are a reviewer only. Do not rewrite the title or use external knowledge.'
+    ].join(' ');
+    const reviewInput = {
+      finalTitle: normalizeText(input.title),
+      reviewFeedback: normalizeText(input.reviewFeedback) || null,
+      currentTitle: normalizeText(input.existingTitle),
+      advertisedApplication: input.advertisedApplication || null,
+      vehicleDecision: input.vehicleDecision || null,
+      applicableTitleRules: input.applicableTitleRules || null,
+      sourcePriority: input.sourcePriority || [],
+      authoritativeValues: input.authoritativeValues || {},
+      sourceEvidence: input.sourceEvidence || {},
+      selectedFitmentRows: Array.isArray(input.selectedRows) ? input.selectedRows.map(row => ({
+        id: normalizeText(row.id), startYear: row.startYear ?? null, endYear: row.endYear ?? null,
+        evidence: normalizeText(row.evidence),
+        variantEvidence: Array.isArray(row.variantEvidence) ? row.variantEvidence.map(normalizeText) : []
+      })) : [],
+      additionalEligibleRows: Array.isArray(input.additionalEligibleRows) ? input.additionalEligibleRows.map(row => ({
+        id: normalizeText(row.id), startYear: row.startYear ?? null, endYear: row.endYear ?? null,
+        evidence: normalizeText(row.evidence),
+        variantEvidence: Array.isArray(row.variantEvidence) ? row.variantEvidence.map(normalizeText) : []
+      })) : [],
+      listingNoteEvidence: Array.isArray(input.listingNoteEvidence) ? input.listingNoteEvidence.map(row => ({
+        id: normalizeText(row.id), source: normalizeText(row.source), evidence: normalizeText(row.evidence)
+      })) : [],
+        otherTrustedEvidence: Array.isArray(input.otherTrustedEvidence) ? input.otherTrustedEvidence.map(row => ({
+          id: normalizeText(row.id), source: normalizeText(row.source), evidence: normalizeText(row.evidence)
+        })) : [],
+      fallbackTitleEvidence: input.fallbackTitleEvidence || null
+    };
+    if (!reviewInput.finalTitle) throw new Error('Fitment review requires a final title.');
+    const requestBody = {
+      model: this.model,
+      temperature: 0,
+      response_format: {
+        type: 'json_schema',
+        json_schema: {
+          name: 'phase74_final_fitment_review',
+          strict: true,
+          schema: {
+            type: 'object', additionalProperties: false,
+            required: ['verdict', 'reason', 'citedRowIds', 'advertisedIdentityAssessment', 'qualifierScopeAssessment', 'productIdentityAssessment', 'materialOmissions', 'unsupportedClaims', 'rowAssessments'],
+            properties: {
+              verdict: { type: 'string', enum: ['PASS', 'REVIEW'] },
+              reason: { type: 'string' },
+              citedRowIds: { type: 'array', items: { type: 'string' } },
+              advertisedIdentityAssessment: { type: 'string', enum: ['SUPPORTED', 'CHANGED', 'UNCLEAR'] },
+              qualifierScopeAssessment: { type: 'string', enum: ['ACCURATE', 'INACCURATE', 'UNCLEAR'] },
+              productIdentityAssessment: { type: 'string', enum: ['SUPPORTED', 'CONFLICT', 'UNCLEAR'] },
+              materialOmissions: { type: 'array', items: { type: 'string' } },
+              unsupportedClaims: { type: 'array', items: { type: 'string' } },
+              rowAssessments: { type: 'array', items: { type: 'object', additionalProperties: false,
+                required: ['rowId', 'conditions', 'titleCoverage', 'explanation'],
+                properties: {
+                  rowId: { type: 'string' },
+                  conditions: { type: 'string' },
+                  titleCoverage: { type: 'string', enum: ['ACCURATE', 'OMITTED', 'OVERAPPLIED', 'UNSUPPORTED', 'UNCLEAR'] },
+                  explanation: { type: 'string' }
+                } } }
+            }
+          }
+        }
+      },
+      messages: [
+        { role: 'system', content: systemMessage },
+        { role: 'user', content: JSON.stringify(reviewInput) }
+      ]
+    };
+    if (this.logPhase74AiPayload) {
+      console.log(`[Phase7.4 Fitment Review AI Payload]\n${JSON.stringify(requestBody, null, 2)}`);
+    }
+    const response = await retryWithBackoff(
+      async () => this.postPhase74Logged('fitment-review', input.listing, requestBody),
+      { maxAttempts: this.maxAttempts, baseDelayMs: this.baseDelayMs }
+    );
+    const content = String(response?.data?.choices?.[0]?.message?.content || '').trim();
+    const parsed = extractJsonObject(content);
+    if (!parsed || !['PASS', 'REVIEW'].includes(parsed.verdict) ||
+        !normalizeText(parsed.reason) || !Array.isArray(parsed.citedRowIds) ||
+        !Array.isArray(parsed.rowAssessments) ||
+        !Array.isArray(parsed.materialOmissions) || !Array.isArray(parsed.unsupportedClaims) ||
+        !['SUPPORTED', 'CHANGED', 'UNCLEAR'].includes(parsed.advertisedIdentityAssessment) ||
+        !['ACCURATE', 'INACCURATE', 'UNCLEAR'].includes(parsed.qualifierScopeAssessment) ||
+        !['SUPPORTED', 'CONFLICT', 'UNCLEAR'].includes(parsed.productIdentityAssessment)) {
+      throw new Error('Fitment review returned an invalid response.');
+    }
+    return {
+      verdict: parsed.verdict,
+      reason: normalizeText(parsed.reason),
+      citedRowIds: parsed.citedRowIds,
+      advertisedIdentityAssessment: parsed.advertisedIdentityAssessment,
+      qualifierScopeAssessment: parsed.qualifierScopeAssessment,
+      productIdentityAssessment: parsed.productIdentityAssessment,
+      materialOmissions: parsed.materialOmissions,
+      unsupportedClaims: parsed.unsupportedClaims,
+      rowAssessments: parsed.rowAssessments
+    };
+  }
+
+  async generateTitleAndDescriptionFromRuntimePrompt(promptArtifact = {}, listing = null, options = {}) {
+    if (!promptArtifact || promptArtifact.kind === 'title-generation-bypass') {
+      return {
+        generatedTitle: '',
+        generatedDescription: '',
+        shortDescription: '',
+        reasoningSummary: 'Config-driven runtime prompt bypassed title generation.',
+        titleReviewStatus: 'Skipped - Manual Override',
+        titleReviewReason: 'manual_override',
+        titleReviewNotes: 'Manual override bypassed shadow title generation.',
+        materialRestrictions: [],
+        restrictedTermDecisions: [],
+        titleSegments: [],
+        ruleSelfAudit: null,
+        rawContent: '',
+        parsedKeys: [],
+        recognizedKeys: []
+      };
+    }
+    const systemMessage = normalizeText(promptArtifact.systemMessage);
+    if (!systemMessage) throw new Error('Runtime prompt artifact is missing systemMessage.');
+
+    const promptKeySource = JSON.stringify({
+      systemMessage,
+      userPayload: promptArtifact.userPayload || {}
+    });
+    const promptDigest = crypto
+      .createHash('sha256')
+      .update(promptKeySource, 'utf8')
+      .digest('hex')
+      .slice(0, 16);
+
+    const requestBody = {
+      model: this.model,
+      temperature: 0,
+      response_format: phase74TitleResponseFormat({ titleSegmentsAreCanonical: true }),
+      messages: [
+        { role: 'system', content: systemMessage },
+        { role: 'user', content: JSON.stringify(promptArtifact.userPayload || {}) }
+      ]
+    };
+    const configuredDetails = [...new Set((promptArtifact.userPayload?.titlePolicy?.categoryRules || [])
+      .flatMap(rule => rule.priorityDetails || []).map(item => normalizeText(item.detail)).filter(Boolean))];
+    const runtimeSchema = requestBody.response_format.json_schema.schema;
+    runtimeSchema.required = runtimeSchema.required.filter(key => key !== 'titleReviewStatus');
+    delete runtimeSchema.properties.titleReviewStatus;
+    const listingEvidence = promptArtifact.userPayload?.resolvedListing || {};
+    const suppliedEvidenceIds = new Set((listingEvidence.categoryPriorityEvidenceSources || [])
+      .map(item => normalizeText(item?.id)).filter(Boolean));
+    for (const candidate of listingEvidence.titleFitmentCandidates?.eligibleCandidates || []) {
+      const candidateId = normalizeText(candidate?.id);
+      if (candidateId) suppliedEvidenceIds.add(candidateId);
+      for (const row of candidate?.sourceRows || []) {
+        const rowId = normalizeText(row?.id);
+        if (rowId) suppliedEvidenceIds.add(rowId);
+      }
+    }
+    for (const item of promptArtifact.userPayload?.requiredDecisionCoverage?.explicitSideEvidence || []) {
+      const sideEvidenceId = normalizeText(item?.id);
+      if (sideEvidenceId) suppliedEvidenceIds.add(sideEvidenceId);
+    }
+    const evidenceIdEnum = [...suppliedEvidenceIds];
+    const evidenceItemSchema = evidenceIdEnum.length
+      ? { type: 'string', enum: evidenceIdEnum }
+      : { type: 'string', enum: ['__NO_SUPPLIED_EVIDENCE__'] };
+    runtimeSchema.required.push('finalDisposition', 'blockingIssues', 'calculatedTitle', 'calculatedCharacterCount');
+    runtimeSchema.properties.finalDisposition = { type: 'string', enum: ['COMPLETED', 'NEEDS_REVIEW'] };
+    runtimeSchema.properties.blockingIssues = {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        required: ['reasonCode', 'detail', 'evidenceIds'],
+        properties: {
+          reasonCode: { type: 'string' },
+          detail: { type: 'string' },
+          evidenceIds: { type: 'array', items: evidenceItemSchema }
+        }
+      }
+    };
+    runtimeSchema.properties.calculatedTitle = { type: 'string' };
+    runtimeSchema.properties.calculatedCharacterCount = { type: 'integer', minimum: 0, maximum: 1000 };
+    runtimeSchema.required.push('vehicleDecision');
+    runtimeSchema.properties.vehicleDecision = {
+      type: 'object', additionalProperties: false,
+      required: ['resolved', 'make', 'model', 'yearRange', 'evidenceIds', 'source', 'evidence', 'reason'],
+      properties: { resolved: { type: 'boolean' },
+        evidenceIds: { type: 'array', items: evidenceItemSchema },
+        ...Object.fromEntries(['make', 'model', 'yearRange', 'source', 'evidence', 'reason'].map(key => [key, { type: ['string', 'null'] }])) }
+    };
+    runtimeSchema.required.push('sideDecision');
+    runtimeSchema.properties.sideDecision = {
+      type: 'object', additionalProperties: false,
+      required: ['side', 'placement', 'evidenceIds', 'source', 'evidence', 'disposition', 'omissionReason'],
+      properties: {
+        evidenceIds: { type: 'array', items: evidenceItemSchema },
+        disposition: { type: 'string', enum: ['INCLUDED', 'SAFE_TO_OMIT', 'BLOCKING', 'NOT_APPLICABLE'] },
+        omissionReason: { type: 'string' },
+        ...Object.fromEntries(['side', 'placement', 'source', 'evidence'].map(key => [key, { type: ['string', 'null'] }]))
+      }
+    };
+    const fitmentEvidenceIds = [...new Set((listingEvidence.titleFitmentCandidates?.eligibleCandidates || [])
+      .flatMap(candidate => candidate?.sourceRows?.length ? candidate.sourceRows : [candidate])
+      .map(row => normalizeText(row?.id)).filter(Boolean))];
+    const fitmentEvidenceItemSchema = fitmentEvidenceIds.length
+      ? { type: 'string', enum: fitmentEvidenceIds }
+      : { type: 'string', enum: ['__NO_FITMENT_ROWS__'] };
+    runtimeSchema.required.push('decisionCoverage');
+    runtimeSchema.properties.decisionCoverage = {
+      type: 'object', additionalProperties: false,
+      required: ['sideEvidenceAssessed', 'fitmentEvidenceIdsAssessed', 'productIdentityDecision',
+        'productIdentityEvidenceIds', 'productIdentityReason'],
+      properties: {
+        sideEvidenceAssessed: { type: 'boolean' },
+        fitmentEvidenceIdsAssessed: { type: 'array', items: fitmentEvidenceItemSchema },
+        productIdentityDecision: { type: 'string', enum: ['SUPPORTS_EXISTING', 'UPGRADE', 'BLOCKING'] },
+        productIdentityEvidenceIds: { type: 'array', items: evidenceItemSchema },
+        productIdentityReason: { type: 'string' }
+      }
+    };
+    runtimeSchema.required.push('fitmentRowAssessments');
+    runtimeSchema.properties.fitmentRowAssessments = {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        required: ['rowId', 'appliesToAdvertisedTitle', 'allExplicitQualifiersAssessed', 'qualifierDetails'],
+        properties: {
+          rowId: fitmentEvidenceItemSchema,
+          appliesToAdvertisedTitle: { type: 'boolean' },
+          allExplicitQualifiersAssessed: { type: 'boolean' },
+          qualifierDetails: { type: 'array', items: { type: 'string' } }
+        }
+      }
+    };
+    runtimeSchema.required.push(
+      'titleAction',
+      'materialRestrictions',
+      'restrictedTermDecisions',
+      'titleSegments',
+      'ruleSelfAudit'
+    );
+    runtimeSchema.properties.titleAction = {
+      type: 'string', enum: ['RETAIN_EXISTING', 'REWRITE']
+    };
+    runtimeSchema.properties.materialRestrictions = {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        required: ['detail', 'appliesTo', 'evidenceIds', 'evidence', 'appliesToAdvertisedTitle',
+          'buyerSelectionImpact', 'titleSegmentKeys', 'titleRepresentation', 'disposition', 'omissionReason'],
+        properties: {
+          detail: { type: 'string' },
+          appliesTo: { type: ['string', 'null'] },
+          evidenceIds: { type: 'array', items: evidenceItemSchema },
+          evidence: { type: ['string', 'null'] },
+          appliesToAdvertisedTitle: { type: 'boolean' },
+          buyerSelectionImpact: { type: 'string', enum: ['CHANGES_SELECTION', 'NO_CHANGE', 'UNKNOWN'] },
+          titleSegmentKeys: { type: 'array', items: { type: 'string' } },
+          titleRepresentation: { type: 'string' },
+          omissionReason: { type: 'string' },
+          disposition: {
+            type: 'string',
+            enum: ['INCLUDED', 'SAFE_TO_OMIT', 'BLOCKING', 'NOT_APPLICABLE']
+          }
+        }
+      }
+    };
+    runtimeSchema.properties.restrictedTermDecisions = {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        required: ['term', 'used', 'evidenceVerified', 'source', 'evidence'],
+        properties: {
+          term: { type: 'string' },
+          used: { type: 'boolean' },
+          evidenceVerified: { type: 'boolean' },
+          source: { type: ['string', 'null'] },
+          evidence: { type: ['string', 'null'] }
+        }
+      }
+    };
+    runtimeSchema.properties.titleSegments = {
+      type: 'array',
+      items: {
+        type: 'object', additionalProperties: false,
+        required: ['key', 'value', 'selection', 'evidenceVerified', 'evidenceIds', 'removable', 'retentionPriority'],
+        properties: {
+          key: { type: 'string' },
+          value: { type: 'string' },
+          selection: { type: 'string', enum: ['REQUIRED', 'OPTIONAL_SELECTED', 'OPTIONAL_OMITTED'] },
+          evidenceVerified: { type: 'boolean' },
+          evidenceIds: { type: 'array', items: evidenceItemSchema },
+          removable: { type: 'boolean' },
+          retentionPriority: { type: 'integer', minimum: 0, maximum: 100 }
+        }
+      }
+    };
+    runtimeSchema.properties.ruleSelfAudit = {
+      type: 'object', additionalProperties: false,
+      required: ['structureFollowed', 'unresolvedSourceConflict', 'unsupportedClaim', 'notes'],
+      properties: {
+        structureFollowed: { type: 'boolean' },
+        unresolvedSourceConflict: { type: 'boolean' },
+        unsupportedClaim: { type: 'boolean' },
+        notes: { type: 'string' }
+      }
+    };
+    if (configuredDetails.length) {
+      requestBody.response_format.json_schema.schema.properties.categoryPriorityDetails.items.properties.detail.enum = configuredDetails;
+    }
+    if (evidenceIdEnum.length) {
+      runtimeSchema.properties.categoryPriorityDetails.items.properties.source.enum = [null, ...evidenceIdEnum];
+      runtimeSchema.properties.restrictedTermDecisions.items.properties.source.enum = [null, ...evidenceIdEnum];
+    }
+
+    const shouldUsePromptCache = this.promptCacheEnabled && this.promptCacheKey;
+    if (shouldUsePromptCache) {
+      requestBody.prompt_cache_key = `${this.promptCacheKey}:runtime:${promptDigest}`;
+    }
+
+    if (this.logPhase74AiPayload) {
+      console.log(
+        `[Phase7.4 Runtime AI Payload] configVersion='${promptArtifact?.metadata?.configurationVersion || ''}' ` +
+          `promptDigest='${promptDigest}'\n${JSON.stringify(requestBody, null, 2)}`
+      );
+    }
+    const postRuntimeRequest = async () => this.postPhase74Logged('title-generation', listing, requestBody);
+
+    let response;
+    try {
+      response = await retryWithBackoff(
+        postRuntimeRequest,
+        {
+          maxAttempts: options.singleAttempt === true ? 1 : this.maxAttempts,
+          baseDelayMs: this.baseDelayMs
+        }
+      );
+    } catch (error) {
+      if (options.singleAttempt === true || !shouldUsePromptCache || !isPromptCacheUnsupported(error)) {
+        throw error;
+      }
+      this.promptCacheEnabled = false;
+      delete requestBody.prompt_cache_key;
+      response = await retryWithBackoff(
+        postRuntimeRequest,
+        {
+          maxAttempts: this.maxAttempts,
+          baseDelayMs: this.baseDelayMs
+        }
+      );
+    }
+
+    const content = String(response?.data?.choices?.[0]?.message?.content || '').trim();
+    const parsed = extractJsonObject(content) || {};
+    const generatedTitle = readParsedText(parsed, ['generatedTitle', 'title', 'optimizedTitle']);
+    const generatedDescription = readParsedText(parsed, ['generatedDescription', 'description', 'aiDescription']);
+    const declaredFinalDisposition = readParsedText(parsed, ['finalDisposition']);
+    const titleReviewReason = readParsedText(parsed, ['titleReviewReason', 'reviewReason']);
+    const titleReviewNotes = readParsedText(parsed, ['titleReviewNotes', 'reviewNotes']);
+    const blockingIssues = Array.isArray(parsed.blockingIssues) ? parsed.blockingIssues.map(item => ({
+      reasonCode: normalizeText(item?.reasonCode),
+      detail: normalizeText(item?.detail),
+      evidenceIds: normalizeTextArray(item?.evidenceIds)
+    })) : [];
+    const decisionDiagnostics = [];
+    for (const restriction of parsed.materialRestrictions || []) {
+      if (normalizeText(restriction?.disposition) !== 'BLOCKING') continue;
+      const detail = normalizeText(restriction?.detail);
+      const alreadyRepresented = blockingIssues.some(issue => normalizeText(issue.detail) === detail);
+      if (!alreadyRepresented) blockingIssues.push({
+        reasonCode: 'BLOCKING_QUALIFIER', detail, evidenceIds: normalizeTextArray(restriction?.evidenceIds)
+      });
+    }
+    for (const restriction of parsed.materialRestrictions || []) {
+      if (normalizeText(restriction?.disposition) !== 'SAFE_TO_OMIT' ||
+          normalizeText(restriction?.buyerSelectionImpact) === 'NO_CHANGE') continue;
+      const detail = normalizeText(restriction?.detail);
+      if (!blockingIssues.some(issue => issue.reasonCode === 'UNSAFE_QUALIFIER_OMISSION' &&
+          normalizeText(issue.detail) === detail)) {
+        decisionDiagnostics.push({
+          reasonCode: 'UNSAFE_QUALIFIER_OMISSION',
+          detail: detail || 'A buyer-selection qualifier was omitted without establishing that omission is safe.',
+          evidenceIds: normalizeTextArray(restriction?.evidenceIds)
+        });
+      }
+    }
+    for (const restriction of parsed.materialRestrictions || []) {
+      const disposition = normalizeText(restriction?.disposition);
+      const applies = restriction?.appliesToAdvertisedTitle === true;
+      const detail = normalizeText(restriction?.detail);
+      if (!applies && disposition !== 'NOT_APPLICABLE') {
+        decisionDiagnostics.push({
+          reasonCode: 'QUALIFIER_APPLICABILITY_CONTRADICTION',
+          detail: detail || 'A qualifier outside the advertised title was not marked NOT_APPLICABLE.',
+          evidenceIds: normalizeTextArray(restriction?.evidenceIds)
+        });
+        continue;
+      }
+      if (applies && disposition === 'NOT_APPLICABLE') {
+        decisionDiagnostics.push({
+          reasonCode: 'QUALIFIER_APPLICABILITY_CONTRADICTION',
+          detail: detail || 'A qualifier belonging to the advertised title was marked NOT_APPLICABLE.',
+          evidenceIds: normalizeTextArray(restriction?.evidenceIds)
+        });
+        continue;
+      }
+      if (!applies || disposition !== 'INCLUDED') continue;
+      const segmentKeys = normalizeTextArray(restriction?.titleSegmentKeys);
+      const representation = normalizeText(restriction?.titleRepresentation);
+      const segmentValues = (parsed?.titleSegments || [])
+        .filter(segment => segmentKeys.includes(normalizeText(segment?.key)))
+        .map(segment => normalizeText(segment?.value)).filter(Boolean).join(' ');
+      if (!segmentKeys.length || !representation ||
+          !segmentValues.toLocaleLowerCase('en-US').includes(representation.toLocaleLowerCase('en-US'))) {
+        decisionDiagnostics.push({
+          reasonCode: 'MISSING_QUALIFIER_TITLE_REPRESENTATION',
+          detail: detail || 'An included qualifier is not represented in its cited title segment.',
+          evidenceIds: normalizeTextArray(restriction?.evidenceIds)
+        });
+      }
+    }
+    if (normalizeText(parsed?.sideDecision?.disposition) === 'BLOCKING' &&
+        !blockingIssues.some(issue => issue.reasonCode === 'BLOCKING_SIDE')) {
+      blockingIssues.push({
+        reasonCode: 'BLOCKING_SIDE',
+        detail: normalizeText(parsed?.sideDecision?.omissionReason) || 'Side evidence could not be resolved safely.',
+        evidenceIds: normalizeTextArray(parsed?.sideDecision?.evidenceIds)
+      });
+    }
+    if (declaredFinalDisposition === 'NEEDS_REVIEW' && !blockingIssues.length) {
+      blockingIssues.push({
+        reasonCode: 'AI_DECLARED_REVIEW',
+        detail: titleReviewReason || titleReviewNotes || 'AI identified an unresolved title issue.',
+        evidenceIds: []
+      });
+    }
+    if (parsed?.vehicleDecision?.resolved === false) {
+      blockingIssues.push({
+        reasonCode: 'UNRESOLVED_VEHICLE_IDENTITY',
+        detail: normalizeText(parsed?.vehicleDecision?.reason) || 'Vehicle identity could not be resolved.',
+        evidenceIds: normalizeTextArray(parsed?.vehicleDecision?.evidenceIds)
+      });
+    }
+    const coverage = parsed?.decisionCoverage;
+    if (coverage && typeof coverage === 'object') {
+      const eligibleCandidates = listingEvidence.titleFitmentCandidates?.eligibleCandidates || [];
+      const rowsByApplicationId = new Map(eligibleCandidates.map(candidate => [
+        normalizeText(candidate?.id),
+        (candidate?.sourceRows?.length ? candidate.sourceRows : [candidate])
+          .map(row => normalizeText(row?.id)).filter(Boolean)
+      ]));
+      const expectedSelectedFitmentIds = [...new Set(normalizeTextArray(parsed?.vehicleDecision?.evidenceIds)
+        .flatMap(id => rowsByApplicationId.get(id) || (fitmentEvidenceIds.includes(id) ? [id] : [])))];
+      const assessedFitmentIds = new Set(normalizeTextArray(coverage.fitmentEvidenceIdsAssessed));
+      const missingFitmentIds = expectedSelectedFitmentIds.filter(id => !assessedFitmentIds.has(id));
+      const rowAssessments = new Map((parsed?.fitmentRowAssessments || [])
+        .map(item => [normalizeText(item?.rowId), item]).filter(([id]) => id));
+      const incompleteRowAssessments = expectedSelectedFitmentIds.filter(id => {
+        const assessment = rowAssessments.get(id);
+        return !assessment || assessment.allExplicitQualifiersAssessed !== true;
+      });
+      const expectedSideEvidenceIds = (promptArtifact?.userPayload?.requiredDecisionCoverage?.explicitSideEvidence || [])
+        .map(item => normalizeText(item?.id)).filter(Boolean);
+      const assessedSideEvidenceIds = new Set(normalizeTextArray(parsed?.sideDecision?.evidenceIds));
+      const missingSideEvidenceIds = expectedSideEvidenceIds.filter(id => !assessedSideEvidenceIds.has(id));
+      if ((expectedSideEvidenceIds.length && coverage.sideEvidenceAssessed !== true) ||
+          missingSideEvidenceIds.length || missingFitmentIds.length) {
+        const missingIds = [...missingSideEvidenceIds, ...missingFitmentIds];
+        decisionDiagnostics.push({
+          reasonCode: 'INCOMPLETE_DECISION_COVERAGE',
+          detail: missingSideEvidenceIds.length
+            ? `Explicit side evidence was not assessed: ${missingSideEvidenceIds.join(', ')}.`
+            : missingFitmentIds.length
+            ? `Selected fitment evidence was not assessed: ${missingFitmentIds.join(', ')}.`
+            : 'Explicit side evidence was not assessed.',
+          evidenceIds: missingIds
+        });
+      }
+      if (incompleteRowAssessments.length) {
+        decisionDiagnostics.push({
+          reasonCode: 'INCOMPLETE_FITMENT_ROW_ASSESSMENT',
+          detail: `Selected fitment rows lack complete qualifier assessment: ${incompleteRowAssessments.join(', ')}.`,
+          evidenceIds: incompleteRowAssessments
+        });
+      }
+      const identityDecision = normalizeText(coverage.productIdentityDecision);
+      const identityEvidenceIds = normalizeTextArray(coverage.productIdentityEvidenceIds);
+      if (identityDecision === 'BLOCKING') {
+        blockingIssues.push({
+          reasonCode: 'BLOCKING_PRODUCT_IDENTITY',
+          detail: normalizeText(coverage.productIdentityReason) || 'Product identity could not be resolved.',
+          evidenceIds: identityEvidenceIds
+        });
+      } else if (!identityEvidenceIds.length) {
+        decisionDiagnostics.push({
+          reasonCode: 'UNGROUNDED_PRODUCT_IDENTITY',
+          detail: 'The product identity decision did not cite supplied evidence.',
+          evidenceIds: []
+        });
+      } else if (identityDecision === 'UPGRADE' && normalizeText(parsed?.titleAction) === 'RETAIN_EXISTING') {
+        decisionDiagnostics.push({
+          reasonCode: 'UNAPPLIED_PRODUCT_IDENTITY_UPGRADE',
+          detail: 'Stronger product identity evidence requires rewriting the existing title.',
+          evidenceIds: identityEvidenceIds
+        });
+      }
+    }
+    const finalDisposition = blockingIssues.length ? 'NEEDS_REVIEW' : 'COMPLETED';
+    const titleReviewStatus = finalDisposition === 'NEEDS_REVIEW' ? 'Needs Review' : 'Completed';
+    const recognizedKeys = Object.keys(parsed).filter(key =>
+      [
+        'generatedTitle',
+        'title',
+        'optimizedTitle',
+        'generatedDescription',
+        'description',
+        'aiDescription',
+        'shortDescription',
+        'reasoningSummary',
+        'finalDisposition',
+        'blockingIssues',
+        'calculatedTitle',
+        'calculatedCharacterCount',
+        'titleReviewReason',
+        'reviewReason',
+        'titleReviewNotes',
+        'reviewNotes',
+        'titleAction',
+        'categoryPriorityDetails',
+        'materialRestrictions',
+        'restrictedTermDecisions',
+        'titleSegments',
+        'ruleSelfAudit'
+      ].includes(key)
+    );
+    return {
+      generatedTitle,
+      generatedDescription,
+      shortDescription: normalizeText(parsed.shortDescription),
+      reasoningSummary: normalizeText(parsed.reasoningSummary),
+      titleReviewStatus,
+      finalDisposition,
+      declaredFinalDisposition,
+      blockingIssues,
+      decisionDiagnostics,
+      calculatedTitle: normalizeText(parsed.calculatedTitle),
+      calculatedCharacterCount: Number.isInteger(parsed.calculatedCharacterCount)
+        ? parsed.calculatedCharacterCount : 0,
+      titleReviewReason,
+      titleReviewNotes,
+      titleAction: normalizeText(parsed.titleAction),
+      categoryPriorityDetails: Array.isArray(parsed.categoryPriorityDetails) ? parsed.categoryPriorityDetails.map(item => ({
+        detail: normalizeText(item?.detail),
+        verified: item?.verified === true,
+        source: item?.source == null ? null : normalizeText(item.source),
+        evidence: item?.evidence == null ? null : normalizeText(item.evidence)
+      })) : [],
+      sideDecision: parsed.sideDecision && typeof parsed.sideDecision === 'object' ? {
+        ...parsed.sideDecision,
+        disposition: normalizeText(parsed.sideDecision.disposition),
+        omissionReason: normalizeText(parsed.sideDecision.omissionReason),
+        evidenceIds: normalizeTextArray(parsed.sideDecision.evidenceIds),
+        source: normalizeTextArray(parsed.sideDecision.evidenceIds).join('; ') || null
+      } : null,
+      decisionCoverage: parsed.decisionCoverage && typeof parsed.decisionCoverage === 'object' ? {
+        sideEvidenceAssessed: parsed.decisionCoverage.sideEvidenceAssessed === true,
+        fitmentEvidenceIdsAssessed: normalizeTextArray(parsed.decisionCoverage.fitmentEvidenceIdsAssessed),
+        productIdentityDecision: normalizeText(parsed.decisionCoverage.productIdentityDecision),
+        productIdentityEvidenceIds: normalizeTextArray(parsed.decisionCoverage.productIdentityEvidenceIds),
+        productIdentityReason: normalizeText(parsed.decisionCoverage.productIdentityReason)
+      } : null,
+      fitmentRowAssessments: Array.isArray(parsed.fitmentRowAssessments) ? parsed.fitmentRowAssessments.map(item => ({
+        rowId: normalizeText(item?.rowId),
+        appliesToAdvertisedTitle: item?.appliesToAdvertisedTitle === true,
+        allExplicitQualifiersAssessed: item?.allExplicitQualifiersAssessed === true,
+        qualifierDetails: normalizeTextArray(item?.qualifierDetails)
+      })) : [],
+      vehicleDecision: parsed.vehicleDecision && typeof parsed.vehicleDecision === 'object' ? {
+        ...parsed.vehicleDecision,
+        evidenceIds: normalizeTextArray(parsed.vehicleDecision.evidenceIds),
+        source: normalizeTextArray(parsed.vehicleDecision.evidenceIds).join('; ') || null
+      } : null,
+      materialRestrictions: Array.isArray(parsed.materialRestrictions) ? parsed.materialRestrictions.map(item => ({
+        detail: normalizeText(item?.detail),
+        appliesTo: item?.appliesTo == null ? null : normalizeText(item.appliesTo),
+        evidenceIds: normalizeTextArray(item?.evidenceIds),
+        evidence: item?.evidence == null ? null : normalizeText(item.evidence),
+        appliesToAdvertisedTitle: item?.appliesToAdvertisedTitle === true,
+        buyerSelectionImpact: normalizeText(item?.buyerSelectionImpact),
+        titleSegmentKeys: normalizeTextArray(item?.titleSegmentKeys),
+        titleRepresentation: normalizeText(item?.titleRepresentation),
+        disposition: normalizeText(item?.disposition),
+        omissionReason: normalizeText(item?.omissionReason)
+      })) : [],
+      restrictedTermDecisions: Array.isArray(parsed.restrictedTermDecisions) ? parsed.restrictedTermDecisions.map(item => ({
+        term: normalizeText(item?.term),
+        used: item?.used === true,
+        evidenceVerified: item?.evidenceVerified === true || item?.authorized === true,
+        source: item?.source == null ? null : normalizeText(item.source),
+        evidence: item?.evidence == null ? null : normalizeText(item.evidence)
+      })) : [],
+      titleSegments: Array.isArray(parsed.titleSegments) ? parsed.titleSegments.map(item => ({
+        key: normalizeText(item?.key),
+        value: normalizeText(item?.value),
+        selection: normalizeText(item?.selection),
+        evidenceVerified: item?.evidenceVerified === true,
+        evidenceIds: normalizeTextArray(item?.evidenceIds),
+        removable: item?.removable === true,
+        retentionPriority: Number.isInteger(item?.retentionPriority) ? item.retentionPriority : 0
+      })) : [],
+      ruleSelfAudit: parsed.ruleSelfAudit && typeof parsed.ruleSelfAudit === 'object' ? {
+        structureFollowed: parsed.ruleSelfAudit.structureFollowed === true,
+        unresolvedSourceConflict: parsed.ruleSelfAudit.unresolvedSourceConflict === true,
+        unsupportedClaim: parsed.ruleSelfAudit.unsupportedClaim === true,
+        notes: normalizeText(parsed.ruleSelfAudit.notes)
+      } : null,
+      rawContent: content,
+      parsedKeys: Object.keys(parsed),
+      recognizedKeys
     };
   }
 }

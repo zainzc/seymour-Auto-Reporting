@@ -3,6 +3,11 @@ const { loadEnv } = require('../config/loadEnv');
 const AirtableService = require('../services/airtableService');
 const AirtableSchemaService = require('../services/airtableSchemaService');
 const { getInventoryConfig, saveInventoryConfig } = require('../config/configStore');
+const {
+  filterSpecificsByAllowlist,
+  loadRulesLogicAllowlist,
+  resolveRulesLogicTableName
+} = require('../services/rulesLogicService');
 const { asIdentitySet, isPublishedIdentity } = require('../services/phase5IdentityService');
 const { Phase5PublishLogService } = require('../services/phase5PublishLogService');
 const { buildListingPayloadHash, parseCsvList } = require('../services/phase5GovernanceService');
@@ -26,6 +31,10 @@ const PHASE74_ITEM_TITLE_FIELD = 'Item Title';
 const PHASE74_ITEM_DESCRIPTION_FIELD = 'Item Description';
 const RAW_ITEM_JSON_FIELD = 'Raw eBay Item JSON';
 const RAW_OFFER_JSON_FIELD = 'Raw eBay Offer JSON';
+const LISTING_STATUS_FIELD = 'Listing Status';
+const MISSING_DETECTED_FIELD = 'Ended/Missing Detected At';
+const ACTIVE_LISTING_STATUS_VALUE = 'Active';
+const ENDED_LISTING_STATUS_VALUE = 'Ended';
 const EBAY_TRADING_COMPATIBILITY_LEVEL = '1271';
 const EBAY_TRADING_DEFAULT_SITE_ID = '0';
 
@@ -67,8 +76,10 @@ const UPSERT_FIELDS = [
   'Price',
   'Currency',
   'eBay Category ID',
+  LISTING_STATUS_FIELD,
   'Source',
   'eBay Environment',
+  MISSING_DETECTED_FIELD,
   'Last Synced At'
 ];
 
@@ -107,6 +118,36 @@ function normalizeFieldKey(value) {
   return normalizeText(value)
     .toLowerCase()
     .replace(/\s+/g, ' ');
+}
+
+function parseJsonObject(value) {
+  if (!value && value !== 0) return null;
+  if (typeof value === 'object' && !Array.isArray(value)) return value;
+  try {
+    const parsed = JSON.parse(String(value));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function parseRulesLogicPrefixFromIpn(value = '') {
+  const text = normalizeText(value);
+  if (!text) return '';
+  const firstSegment = normalizeText(text.split('-')[0]);
+  if (/^\d{3}$/.test(firstSegment)) return firstSegment;
+  const match = text.match(/^(\d{3})/);
+  return match && match[1] ? match[1] : firstSegment;
+}
+
+function buildFilteredSpecificsPayloads(itemSpecificsObject = {}, cSpecificsObject = {}, allowlistContext = null) {
+  const filteredItem = filterSpecificsByAllowlist(itemSpecificsObject || {}, allowlistContext || new Map());
+  const filteredC = filterSpecificsByAllowlist(cSpecificsObject || {}, allowlistContext || new Map());
+  return {
+    itemSpecifics: filteredItem.filtered || {},
+    cSpecifics: filteredC.filtered || {},
+    skippedNames: Array.from(new Set([...(filteredItem.skipped || []), ...(filteredC.skipped || [])]))
+  };
 }
 
 function decodeXmlEntities(value = '') {
@@ -232,6 +273,60 @@ function normalizeFetchPagingMode(value = '') {
     return 'continue_from_last_page';
   }
   return DEFAULT_FETCH_PAGING_MODE;
+}
+
+function isActiveListingStatus(value = '') {
+  const text = normalizeText(value).toLowerCase();
+  return !text || text === 'active';
+}
+
+function isEndedListingStatus(value = '') {
+  const text = normalizeText(value).toLowerCase();
+  return text === 'ended' || text === 'completed' || text === 'deleted' || text === 'removed' || text === 'inactive';
+}
+
+const EBAY_CREDENTIAL_FIELDS = [
+  'phase5EbayClientId',
+  'phase5EbayDevId',
+  'phase5EbayClientSecret',
+  'phase5EbayRuName',
+  'phase5EbayRefreshToken',
+  'phase5EbayUserAccessToken',
+  'phase5EbayRefreshScope',
+  'phase5EbayUserAccessTokenIssuedAt'
+];
+
+function hasAnyEbayCredentialValue(value = {}) {
+  if (!value || typeof value !== 'object') return false;
+  return EBAY_CREDENTIAL_FIELDS.some(field => Boolean(normalizeText(value[field] || '')));
+}
+
+function applyEbayCredentialsForEnvironment(runOptions = {}, environment = 'sandbox') {
+  const targetEnvironment = normalizeEnvironment(environment);
+  const sets =
+    runOptions.phase5EbayCredentialSets && typeof runOptions.phase5EbayCredentialSets === 'object'
+      ? runOptions.phase5EbayCredentialSets
+      : {};
+  const activeSet =
+    sets[targetEnvironment] && typeof sets[targetEnvironment] === 'object'
+      ? sets[targetEnvironment]
+      : {};
+
+  if (!hasAnyEbayCredentialValue(activeSet)) {
+    return {
+      ...runOptions,
+      phase5EbayEnvironment: targetEnvironment
+    };
+  }
+
+  const next = {
+    ...runOptions,
+    phase5EbayEnvironment: targetEnvironment
+  };
+  for (const field of EBAY_CREDENTIAL_FIELDS) {
+    next[field] = normalizeText(activeSet[field] || runOptions[field] || '');
+  }
+  return next;
 }
 
 function getNextFetchPageStateMap(runOptions = {}) {
@@ -677,10 +772,12 @@ function parseTradingApiItems(responseXml = '') {
     const title = normalizeText(extractTagValue(itemXml, 'Title'));
     const description = normalizeText(extractTagValue(itemXml, 'Description'));
     const condition = normalizeText(extractTagValue(itemXml, 'ConditionDisplayName') || extractTagValue(itemXml, 'ConditionID'));
+    const listingStatus = normalizeText(extractTagValue(itemXml, 'ListingStatus') || extractTagValue(itemXml, 'Status'));
 
     out.push({
       item: {
         sku,
+        listingStatus: listingStatus || ACTIVE_LISTING_STATUS_VALUE,
         condition,
         conditionDescription: '',
         product: {
@@ -1390,8 +1487,8 @@ function buildTradingImportCollections(syncResult = {}, fetchLimit = 0) {
 
   const selectedBulk =
     Number(fetchLimit) > 0
-      ? bulkListings.slice(0, Number(fetchLimit))
-      : bulkListings;
+      ? bulkListings.filter(item => isActiveListingStatus(item?.listingStatus)).slice(0, Number(fetchLimit))
+      : bulkListings.filter(item => isActiveListingStatus(item?.listingStatus));
 
   const inventoryItems = [];
   const offersBySku = new Map();
@@ -1412,6 +1509,8 @@ function buildTradingImportCollections(syncResult = {}, fetchLimit = 0) {
             ? bulk.quantity
             : 0;
     const listingId = normalizeText(deep?.ebayItemId || itemId);
+    const listingStatus = normalizeText(deep?.listingStatus || bulk?.listingStatus || ACTIVE_LISTING_STATUS_VALUE);
+    if (!isActiveListingStatus(listingStatus)) continue;
     const priceValue = normalizeText(deep?.currentPrice || bulk?.currentPrice);
     const currencyValue = normalizeText(deep?.currency || '');
     const categoryId = normalizeText(deep?.categoryId || '');
@@ -1425,6 +1524,7 @@ function buildTradingImportCollections(syncResult = {}, fetchLimit = 0) {
 
     inventoryItems.push({
       sku,
+      listingStatus: listingStatus || ACTIVE_LISTING_STATUS_VALUE,
       condition: normalizeText(deep?.conditionDisplayName || deep?.conditionId || ''),
       conditionDescription: '',
       rawDeepListing: deep || null,
@@ -1500,7 +1600,8 @@ async function fetchTradingActiveListings(
       throw error;
     }
 
-    const pageRows = parseTradingApiItems(responseXml);
+    const pageRows = parseTradingApiItems(responseXml)
+      .filter(row => isActiveListingStatus(row?.item?.listingStatus));
     for (const row of pageRows) {
       if (inventoryItems.length >= fetchLimit) break;
       inventoryItems.push(row.item);
@@ -1528,7 +1629,8 @@ async function fetchTradingActiveListings(
   return {
     inventoryItems: inventoryItems.slice(0, fetchLimit),
     offersBySku,
-    pagesFetched: pageNumber - 1
+    pagesFetched: pageNumber - 1,
+    totalPages
   };
 }
 
@@ -1744,8 +1846,9 @@ function buildSeoKeywords(parts = []) {
 
 async function runEbayListingSync(options = {}, progressCallback = () => {}) {
   const stored = getInventoryConfig('phase2Config') || {};
-  const runOptions = { ...stored, ...options };
-  const environment = normalizeEnvironment(runOptions.phase5EbayEnvironment || process.env.EBAY_ENVIRONMENT || 'sandbox');
+  const mergedOptions = { ...stored, ...options };
+  const environment = normalizeEnvironment(mergedOptions.phase5EbayEnvironment || process.env.EBAY_ENVIRONMENT || 'sandbox');
+  const runOptions = applyEbayCredentialsForEnvironment(mergedOptions, environment);
   const clientId = normalizeText(runOptions.phase5EbayClientId || process.env.EBAY_CLIENT_ID || '');
   const clientSecret = normalizeText(runOptions.phase5EbayClientSecret || process.env.EBAY_CLIENT_SECRET || '');
   const userAccessToken = normalizeOAuthToken(
@@ -1904,6 +2007,7 @@ async function runEbayListingSync(options = {}, progressCallback = () => {}) {
       totalPages = pageParsed.totalPages;
     }
     lastFetchedPage = pageNumber;
+    const pageItemCount = Array.isArray(pageParsed.listings) ? pageParsed.listings.length : 0;
     const remaining = maxBulkListings > 0 ? Math.max(0, maxBulkListings - bulkListings.length) : pageParsed.listings.length;
     bulkListings.push(...(maxBulkListings > 0 ? pageParsed.listings.slice(0, remaining) : pageParsed.listings));
     emitProgress(progressCallback, {
@@ -1912,10 +2016,18 @@ async function runEbayListingSync(options = {}, progressCallback = () => {}) {
       counts: {
         pageNumber,
         totalPages,
-        bulkCount: bulkListings.length
+        bulkCount: bulkListings.length,
+        pageItemCount,
+        parsedTotalPages: pageParsed.totalPages || 0
       },
-      message: `Fetched page ${pageNumber}/${Math.max(totalPages, 1)} (bulk listings=${bulkListings.length}).`
+      message:
+        `Fetched page ${pageNumber}/${Math.max(totalPages, 1)} ` +
+        `(pageItems=${pageItemCount}, bulk listings=${bulkListings.length}, parsedTotalPages=${pageParsed.totalPages || 0}).`
     });
+    console.log(
+      `[runEbayListingSync] page=${pageNumber} totalPages=${Math.max(totalPages, 1)} ` +
+      `pageItems=${pageItemCount} bulkListings=${bulkListings.length} parsedTotalPages=${pageParsed.totalPages || 0}`
+    );
     if (maxBulkListings > 0 && bulkListings.length >= maxBulkListings) {
       break;
     }
@@ -2224,6 +2336,24 @@ function alignFieldsToExisting(fields = {}, existingFields = new Set()) {
   return out;
 }
 
+function preserveExistingSpecifics(fields = {}, existingRecordFields = null) {
+  if (!existingRecordFields || typeof existingRecordFields !== 'object') {
+    return fields;
+  }
+  const protectedFieldNames = [
+    'Item Specifics',
+    'Item Specifics - All C: values relevant to item'
+  ];
+  const next = { ...(fields || {}) };
+  for (const fieldName of protectedFieldNames) {
+    const existingValue = normalizeText(existingRecordFields[fieldName]);
+    if (existingValue) {
+      next[fieldName] = existingRecordFields[fieldName];
+    }
+  }
+  return next;
+}
+
 function buildUpsertFields(
   item = {},
   offer = {},
@@ -2306,8 +2436,10 @@ function buildUpsertFields(
     Price: price,
     Currency: currency,
     'eBay Category ID': categoryId,
+    [LISTING_STATUS_FIELD]: normalizeText(item?.listingStatus || ACTIVE_LISTING_STATUS_VALUE) || ACTIVE_LISTING_STATUS_VALUE,
     Source: sourceLabel,
     'eBay Environment': environment,
+    [MISSING_DETECTED_FIELD]: null,
     'Last Synced At': new Date().toISOString()
   };
   if (hasLegacyPrimaryField) {
@@ -2390,6 +2522,85 @@ async function flushBatch(airtableService, tableName, rows = [], summary = {}, d
       incompatibleFields.forEach(name => skippedIncompatible.add(name));
       attempts += 1;
     }
+  }
+}
+
+function shouldReconcileMissingListings(summary = {}, runOptions = {}, environment = 'sandbox', sourceApi = 'trading') {
+  const enabled = String(runOptions.ebaySandboxReconcileMissingListings ?? 'true').trim().toLowerCase() !== 'false';
+  if (!enabled) return false;
+  if (normalizeEnvironment(environment) !== 'sandbox') return false;
+  if (sourceApi !== 'trading') return false;
+  if (summary.destinationMode !== 'airtable') return false;
+  const startPage = Number(summary.fetchStartPage || 0) || 0;
+  const lastPage = Number(summary.fetchLastPage || 0) || 0;
+  const totalPages = Math.max(1, Number(summary.fetchTotalPages || 1) || 1);
+  return startPage === 1 && lastPage >= totalPages;
+}
+
+async function markMissingAirtableListingsEnded(
+  airtableService,
+  tableName,
+  existingRows = [],
+  activeKeys = new Set(),
+  environment = 'sandbox',
+  existingFields = new Set(),
+  summary = {},
+  dryRun = true,
+  progressCallback = () => {}
+) {
+  if (!Array.isArray(existingRows) || existingRows.length === 0) {
+    return;
+  }
+  const now = new Date().toISOString();
+  const updates = [];
+
+  for (const row of existingRows) {
+    const recordId = normalizeText(row?.id);
+    const fields = row?.fields || {};
+    const key = resolvePrimaryKeyFromFields(fields);
+    if (!recordId || !key || activeKeys.has(key)) continue;
+
+    const rowEnvironment = normalizeEnvironment(fields['eBay Environment'] || environment);
+    if (rowEnvironment !== environment) continue;
+    if (isEndedListingStatus(fields[LISTING_STATUS_FIELD])) continue;
+
+    const nextFields = alignFieldsToExisting({
+      [LISTING_STATUS_FIELD]: ENDED_LISTING_STATUS_VALUE,
+      [MISSING_DETECTED_FIELD]: fields[MISSING_DETECTED_FIELD] || now
+    }, existingFields);
+    if (Object.keys(nextFields).length === 0) continue;
+    updates.push({
+      id: recordId,
+      fields: nextFields
+    });
+  }
+
+  summary.missingListingsMarkedEnded = Number(summary.missingListingsMarkedEnded || 0);
+  summary.missingListingsMarkEndedPlanned = Number(summary.missingListingsMarkEndedPlanned || 0);
+  if (updates.length === 0) return;
+
+  if (dryRun) {
+    summary.missingListingsMarkEndedPlanned += updates.length;
+    return;
+  }
+
+  for (let i = 0; i < updates.length; i += 10) {
+    const batch = updates.slice(i, i + 10);
+    const data = await airtableService.request('PATCH', `/${encodeURIComponent(tableName)}`, {
+      data: {
+        records: batch,
+        typecast: true
+      }
+    });
+    summary.missingListingsMarkedEnded += Array.isArray(data?.records) ? data.records.length : 0;
+    emitProgress(progressCallback, {
+      stage: 'ebaysandbox_reconcile_missing',
+      percent: 98,
+      counts: summary,
+      message:
+        `Marking missing sandbox listings as ended: ` +
+        `${Math.min(i + batch.length, updates.length)}/${updates.length}.`
+    });
   }
 }
 
@@ -2866,8 +3077,9 @@ async function mirrorInventoryItemsToSandbox(
 
 async function runEbaySandboxInventoryImport(options = {}, progressCallback = () => {}) {
   const stored = getInventoryConfig('phase2Config') || {};
-  const runOptions = { ...stored, ...options };
-  const environment = normalizeEnvironment(runOptions.phase5EbayEnvironment || process.env.EBAY_ENVIRONMENT || 'sandbox');
+  const mergedOptions = { ...stored, ...options };
+  const environment = normalizeEnvironment(mergedOptions.phase5EbayEnvironment || process.env.EBAY_ENVIRONMENT || 'sandbox');
+  const runOptions = applyEbayCredentialsForEnvironment(mergedOptions, environment);
   const dryRun =
     typeof runOptions.ebaySandboxDryRun === 'boolean'
       ? runOptions.ebaySandboxDryRun
@@ -2898,6 +3110,10 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
   // - production imports should mirror to sandbox only
   // - sandbox imports should go to Airtable only (avoid duplicate re-create attempts in same sandbox account)
   const destinationMode = environment === 'production' ? 'sandbox' : 'airtable';
+  if (environment === 'sandbox' && destinationMode === 'airtable') {
+    runOptions.ebaySandboxFetchPagingMode = DEFAULT_FETCH_PAGING_MODE;
+    runOptions.ebaySandboxFetchMode = DEFAULT_FETCH_PAGING_MODE;
+  }
   const writeToAirtable = destinationMode === 'airtable' || destinationMode === 'both';
   const writeToSandbox = destinationMode === 'sandbox' || destinationMode === 'both';
   const pageSize = toNumber(
@@ -2930,6 +3146,33 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
   const tradingSiteId = normalizeText(
     runOptions.phase5EbaySiteId || process.env.EBAY_TRADING_SITE_ID || EBAY_TRADING_DEFAULT_SITE_ID
   ) || EBAY_TRADING_DEFAULT_SITE_ID;
+  const rulesLogicBaseId = normalizeText(
+    runOptions.rulesLogicBaseId ||
+      process.env.AIRTABLE_RULES_LOGIC_BASE_ID ||
+      process.env.RULES_LOGIC_BASE_ID ||
+      stored.rulesLogicBaseId ||
+      airtableBaseId
+  );
+  const rulesLogicTableName = resolveRulesLogicTableName(
+    runOptions.phase4RulesTableName ||
+      runOptions.phase4RulesDriveFile ||
+      stored.phase4RulesTableName ||
+      stored.phase4RulesDriveFile ||
+      process.env.PHASE4_RULES_TABLE ||
+      'Rule Logic'
+  );
+  const rulesLogicAllowlistByPrefix = new Map();
+  const getRulesLogicAllowlistForPrefix = async prefix => {
+    const key = normalizeText(prefix).toUpperCase();
+    if (rulesLogicAllowlistByPrefix.has(key)) return rulesLogicAllowlistByPrefix.get(key);
+    const context = await loadRulesLogicAllowlist(
+      new AirtableService({ token: airtableToken, baseId: rulesLogicBaseId }),
+      rulesLogicTableName,
+      prefix
+    );
+    rulesLogicAllowlistByPrefix.set(key, context);
+    return context;
+  };
 
   if (writeToAirtable && !airtableToken) throw new Error('Missing AIRTABLE_TOKEN.');
   if (writeToAirtable && !airtableBaseId) throw new Error('Missing AIRTABLE_BASE_ID.');
@@ -2974,12 +3217,17 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
     recordsWritten: 0,
     skippedInvalidRows: 0,
     skippedAlreadyPublished: 0,
+    removedAlreadyPublished: 0,
+    missingListingsMarkedEnded: 0,
+    missingListingsMarkEndedPlanned: 0,
     skippedAlreadyUpToDate: 0,
     skippedStagingUnchanged: 0,
     sandboxMirrored: 0,
     sandboxMirrorFailed: 0,
     fieldsCreated: 0,
     tableCreated: false,
+    rulesLogicSpecificsFilteredRecords: 0,
+    rulesLogicSpecificsSkippedFields: 0,
     errors: []
   };
 
@@ -3053,7 +3301,7 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
             maxBulkListings: fetchLimit,
             getItemConcurrency: Number(runOptions.ebayTradingGetItemConcurrency || runOptions.getItemConcurrency || 3) || 3
           },
-          () => {}
+          progressCallback
         );
         const collections = buildTradingImportCollections(listingSyncResult, fetchLimit);
         inventoryItems = collections.inventoryItems;
@@ -3091,6 +3339,10 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
         inventoryItems = tradingResult.inventoryItems;
         offersBySku = tradingResult.offersBySku;
         summary.tradingPagesFetched = Number(tradingResult.pagesFetched || 0) || 0;
+        summary.fetchStartPage = 1;
+        summary.fetchLastPage = summary.tradingPagesFetched;
+        summary.fetchTotalPages = Math.max(1, Number(tradingResult.totalPages || 1) || 1);
+        summary.fetchNextPage = summary.fetchLastPage >= summary.fetchTotalPages ? 1 : summary.fetchLastPage + 1;
       }
     } catch (error) {
       const status = Number(error?.response?.status || 0);
@@ -3138,7 +3390,7 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
             maxBulkListings: fetchLimit,
             getItemConcurrency: Number(runOptions.ebayTradingGetItemConcurrency || runOptions.getItemConcurrency || 3) || 3
           },
-          () => {}
+          progressCallback
         );
         const collections = buildTradingImportCollections(listingSyncResult, fetchLimit);
         inventoryItems = collections.inventoryItems;
@@ -3176,6 +3428,10 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
         inventoryItems = tradingResult.inventoryItems;
         offersBySku = tradingResult.offersBySku;
         summary.tradingPagesFetched = Number(tradingResult.pagesFetched || 0) || 0;
+        summary.fetchStartPage = 1;
+        summary.fetchLastPage = summary.tradingPagesFetched;
+        summary.fetchTotalPages = Math.max(1, Number(tradingResult.totalPages || 1) || 1);
+        summary.fetchNextPage = summary.fetchLastPage >= summary.fetchTotalPages ? 1 : summary.fetchLastPage + 1;
       }
     }
   } else {
@@ -3314,16 +3570,34 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
     const payloadHashFields = parseCsvList(runOptions.phase5PayloadHashFields || '');
 
     const airtableService = new AirtableService({ token: airtableToken, baseId: airtableBaseId });
+    const existingRecordFieldsByKey = new Map();
+    const existingRecordRowsByKey = new Map();
+    let existingRows = [];
     try {
-      if (hasPayloadHashField) {
-        const existingRows = await airtableService.fetchAllRecords(
-          tableName,
-          [PRIMARY_KEY_FIELD, LEGACY_PRIMARY_KEY_FIELD, payloadHashFieldName]
-        );
-        for (const row of existingRows) {
-          const existingFields = row?.fields || {};
-          const recordKey = resolvePrimaryKeyFromFields(existingFields);
-          if (!recordKey) continue;
+      const existingSelectFields = [
+        PRIMARY_KEY_FIELD,
+        LEGACY_PRIMARY_KEY_FIELD,
+        payloadHashFieldName,
+        'Item Specifics',
+        'Item Specifics - All C: values relevant to item',
+        'Item ID',
+        'eBay Environment',
+        LISTING_STATUS_FIELD,
+        MISSING_DETECTED_FIELD
+      ].filter(fieldName => fieldName && hasFieldByNormalizedName(ensure.existingFields, fieldName));
+      existingRows = await airtableService.fetchAllRecords(
+        tableName,
+        existingSelectFields
+      );
+      for (const row of existingRows) {
+        const existingFields = row?.fields || {};
+        const recordKey = resolvePrimaryKeyFromFields(existingFields);
+        if (!recordKey) continue;
+        existingRecordFieldsByKey.set(recordKey, existingFields);
+        const rowsForKey = existingRecordRowsByKey.get(recordKey) || [];
+        rowsForKey.push(row);
+        existingRecordRowsByKey.set(recordKey, rowsForKey);
+        if (hasPayloadHashField) {
           const hash = normalizeText(existingFields[payloadHashFieldName]);
           if (!hash) continue;
           existingPayloadHashByRecordKey.set(recordKey, hash);
@@ -3331,6 +3605,44 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
       }
     } catch (_) {}
 
+    async function deleteExistingPublishedRowsByKey(recordKey, reason = 'published') {
+      const key = normalizeText(recordKey);
+      if (!key || dryRun) return 0;
+      const rowsForKey = existingRecordRowsByKey.get(key) || [];
+      let deleted = 0;
+      for (const existingRow of rowsForKey) {
+        const recordId = normalizeText(existingRow?.id);
+        if (!recordId) continue;
+        try {
+          await airtableService.deleteRecord(tableName, recordId);
+          deleted += 1;
+          summary.removedAlreadyPublished += 1;
+        } catch (error) {
+          const detail =
+            error?.response?.data?.error?.message ||
+            error?.response?.data?.error ||
+            error?.message ||
+            String(error);
+          if (summary.errors.length < 100) {
+            summary.errors.push(
+              `delete_published_import_row_failed key='${key}' record='${recordId}' reason='${reason}': ${detail}`
+            );
+          }
+        }
+      }
+      if (deleted > 0) {
+        existingRecordRowsByKey.delete(key);
+        existingRecordFieldsByKey.delete(key);
+        existingPayloadHashByRecordKey.delete(key);
+      }
+      return deleted;
+    }
+
+    const activeRecordKeys = new Set(
+      (inventoryItems || [])
+        .map(item => normalizeText(item?.sku))
+        .filter(Boolean)
+    );
     const records = [];
     for (let i = 0; i < inventoryItems.length; i += 1) {
       const item = inventoryItems[i] || {};
@@ -3350,8 +3662,42 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
         continue;
       }
 
+      if (writeToAirtable) {
+        const ipn = normalizeText(fields['IPN (Interchange Part Number)'] || extractBatchInterchangeIpn(item));
+        const prefix = parseRulesLogicPrefixFromIpn(ipn);
+        const itemSpecificsObject = parseJsonObject(fields['Item Specifics']) || {};
+        const cSpecificsObject = parseJsonObject(fields['Item Specifics - All C: values relevant to item']) || {};
+        const allowlistContext = await getRulesLogicAllowlistForPrefix(prefix);
+        const filteredPayloads = buildFilteredSpecificsPayloads(
+          itemSpecificsObject,
+          cSpecificsObject,
+          allowlistContext
+        );
+        if (filteredPayloads.skippedNames.length > 0) {
+          summary.rulesLogicSpecificsFilteredRecords += 1;
+          summary.rulesLogicSpecificsSkippedFields += filteredPayloads.skippedNames.length;
+          if (summary.errors.length < 30) {
+            summary.errors.push(
+              `Rules Logic filtered import specifics ipn='${ipn || 'n/a'}' prefix='${prefix || 'ALL'}' skipped='${filteredPayloads.skippedNames.slice(0, 8).join(', ')}'`
+            );
+          }
+        }
+        fields['Item Specifics'] = stringifyJsonObject(filteredPayloads.itemSpecifics);
+        fields['Item Specifics - All C: values relevant to item'] = stringifyJsonObject(filteredPayloads.cSpecifics);
+        const recordKey = resolvePrimaryKeyFromFields(fields);
+        const preservedSpecifics = preserveExistingSpecifics(
+          fields,
+          existingRecordFieldsByKey.get(recordKey)
+        );
+        fields['Item Specifics'] = preservedSpecifics['Item Specifics'];
+        fields['Item Specifics - All C: values relevant to item'] =
+          preservedSpecifics['Item Specifics - All C: values relevant to item'];
+      }
+      const recordKey = resolvePrimaryKeyFromFields(fields);
+
       if (isPublishedIdentity(fields, publishedIdentitySet)) {
         summary.skippedAlreadyPublished += 1;
+        await deleteExistingPublishedRowsByKey(recordKey, 'published_identity');
         continue;
       }
 
@@ -3380,11 +3726,11 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
         });
         if (legacyHash) hashCandidates.add(legacyHash);
       }
-      const recordKey = resolvePrimaryKeyFromFields(fields);
       const stagingHash = normalizeText(existingPayloadHashByRecordKey.get(recordKey));
 
       if (Array.from(hashCandidates).some(hash => publishedPayloadHashSet.has(hash))) {
         summary.skippedAlreadyUpToDate += 1;
+        await deleteExistingPublishedRowsByKey(recordKey, 'published_payload_hash');
         continue;
       }
       if (stagingHash && hashCandidates.has(stagingHash)) {
@@ -3420,6 +3766,25 @@ async function runEbaySandboxInventoryImport(options = {}, progressCallback = ()
 
     if (records.length > 0) {
       await flushBatch(airtableService, tableName, records.splice(0, records.length), summary, dryRun);
+    }
+
+    if (shouldReconcileMissingListings(summary, runOptions, environment, sourceApi)) {
+      await markMissingAirtableListingsEnded(
+        airtableService,
+        tableName,
+        existingRows,
+        activeRecordKeys,
+        environment,
+        ensure.existingFields,
+        summary,
+        dryRun,
+        progressCallback
+      );
+    } else if (environment === 'sandbox' && sourceApi === 'trading') {
+      summary.errors.push(
+        `Skipped missing-listing reconciliation because the active listing fetch was not a complete page-1 fetch ` +
+        `(startPage=${summary.fetchStartPage || 1}, lastPage=${summary.fetchLastPage || 0}, totalPages=${summary.fetchTotalPages || 1}).`
+      );
     }
   }
 

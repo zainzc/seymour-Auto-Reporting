@@ -3,11 +3,17 @@ const AirtableService = require('../services/airtableService');
 const AirtableSchemaService = require('../services/airtableSchemaService');
 const ClickUpService = require('../services/clickupService');
 const Phase4AiEvaluatorService = require('../services/phase4AiEvaluatorService');
+const {
+  filterSpecificsByAllowlist,
+  loadRulesLogicAllowlist,
+  loadRulesLogicFixedRuleSet,
+  loadRulesLogicRuleSet,
+  normalizeSpecificName,
+  resolveRulesLogicTableName
+} = require('../services/rulesLogicService');
 const { chunkArray } = require('../utils/chunk');
-const oauth2Service = require('../services/oauth2Service');
-const { google } = require('googleapis');
+const { readSheetRows } = require('../services/phase2SheetsService');
 const ElectronStore = require('electron-store').default;
-const ExcelJS = require('exceljs');
 const path = require('path');
 const { asIdentitySet, isPublishedIdentity } = require('../services/phase5IdentityService');
 const { isManualOverrideForField: isManualOverrideFromGovernance } = require('../services/phase5GovernanceService');
@@ -20,7 +26,7 @@ const DEFAULT_PHASE4B_COMPLETED_STATUS = 'Completed / Closed';
 const MASTER_LOAD_LOG_EVERY_ROWS = 5000;
 const DEFAULT_EBAY_LISTINGS_TABLE = 'eBay Listings (API)';
 const LEGACY_EBAY_LISTINGS_TABLE = 'eBay Listings (API) (Mock)';
-const DEFAULT_PHASE4_GLOBAL_DEFAULTS_TABLE = 'Fixed Item Specifics (Global Defaults)';
+const DEFAULT_PHASE4_GLOBAL_DEFAULTS_TABLE = 'Rule Logic';
 const LISTING_ITEM_SPECIFICS_FIELD = 'Item Specifics';
 const LISTING_C_SPECIFICS_FIELD = 'Item Specifics - All C: values relevant to item';
 const EBAY_LISTING_TITLE_FIELD = 'Title';
@@ -127,11 +133,8 @@ function firstNonEmptyField(fields = {}, names = []) {
   return '';
 }
 
-function enforceAllowedValue(candidateValue, allowedValues = []) {
-  const value = normalizeText(candidateValue);
-  if (!value) return '';
-  if (!Array.isArray(allowedValues) || allowedValues.length === 0) return value;
-  return allowedValues.includes(value) ? value : '';
+function normalizeEvaluatedValue(candidateValue) {
+  return normalizeText(candidateValue);
 }
 
 function resolveListingIpn(fields = {}) {
@@ -341,6 +344,71 @@ function stringifyCSpecificMap(map = new Map()) {
   }
 }
 
+function mapSpecificsMapToAspectObject(sourceMap = new Map()) {
+  const out = {};
+  for (const [, entry] of sourceMap instanceof Map ? sourceMap.entries() : []) {
+    const name = normalizeSpecificName(normalizeText(entry?.originalKey || ''));
+    if (!name) continue;
+    const values = toCSpecificValueArray(entry?.values || []);
+    if (values.length === 0) continue;
+    out[name] = values;
+  }
+  return out;
+}
+
+function buildItemSpecificsMapFromAspectObject(aspects = {}, existingMap = new Map()) {
+  const out = new Map();
+  for (const [rawName, rawValue] of Object.entries(aspects || {})) {
+    const name = normalizeSpecificName(rawName);
+    if (!name) continue;
+    const key = normalizeFieldKey(name);
+    if (!key) continue;
+    const values = toCSpecificValueArray(rawValue);
+    if (values.length === 0) continue;
+    const existing = existingMap instanceof Map ? existingMap.get(key) : null;
+    out.set(key, {
+      originalKey: normalizeText(existing?.originalKey || name) || name,
+      values
+    });
+  }
+  return out;
+}
+
+function buildCSpecificMapFromAspectObject(aspects = {}, existingMap = new Map()) {
+  const out = new Map();
+  for (const [rawName, rawValue] of Object.entries(aspects || {})) {
+    const name = normalizeSpecificName(rawName);
+    if (!name) continue;
+    const key = normalizeCSpecificKey(name);
+    if (!key) continue;
+    const values = toCSpecificValueArray(rawValue);
+    if (values.length === 0) continue;
+    const existing = existingMap instanceof Map ? existingMap.get(key) : null;
+    out.set(key, {
+      originalKey: normalizeText(existing?.originalKey || ('C:' + name)) || ('C:' + name),
+      values
+    });
+  }
+  return out;
+}
+
+function filterListingSpecificMapsByRulesLogic(itemSpecificsMap = new Map(), cSpecificMap = new Map(), allowlistContext = null) {
+  const filteredItem = filterSpecificsByAllowlist(mapSpecificsMapToAspectObject(itemSpecificsMap), allowlistContext || new Map());
+  const filteredC = filterSpecificsByAllowlist(mapSpecificsMapToAspectObject(cSpecificMap), allowlistContext || new Map());
+  const nextItemSpecificsMap = buildItemSpecificsMapFromAspectObject(filteredItem.filtered, itemSpecificsMap);
+  const nextCSpecificMap = buildCSpecificMapFromAspectObject(filteredC.filtered, cSpecificMap);
+  const itemSpecificsSerialized = stringifyItemSpecificsMap(nextItemSpecificsMap);
+  const cSpecificsSerialized = stringifyCSpecificMap(nextCSpecificMap);
+  return {
+    nextItemSpecificsMap,
+    nextCSpecificMap,
+    itemSpecificsSerialized,
+    cSpecificsSerialized,
+    itemSpecificsChanged: itemSpecificsSerialized !== stringifyItemSpecificsMap(itemSpecificsMap),
+    cSpecificsChanged: cSpecificsSerialized !== stringifyCSpecificMap(cSpecificMap),
+    skippedNames: Array.from(new Set([...(filteredItem.skipped || []), ...(filteredC.skipped || [])]))
+  };
+}
 function resolveListingIpnFromCSpecifics(fields = {}, cSpecificMap = null) {
   const direct = resolveListingIpn(fields);
   if (direct) return direct;
@@ -353,14 +421,8 @@ function resolveListingIpnFromCSpecifics(fields = {}, cSpecificMap = null) {
   );
 }
 
-function resolveListingConditionsAndOptions(fields = {}, cSpecificMap = null) {
-  const direct = firstNonEmptyField(fields, [
-    EBAY_LISTING_CONDITIONS_FIELD,
-    'c: partshunter203 ebay MOTORS conditions & options',
-    'Listing Conditions and Options'
-  ]);
-  if (direct) return direct;
-  return getListingCSpecificValue(fields, cSpecificMap, 'c: partshunter203 ebay MOTORS conditions & options');
+function resolveListingConditionsAndOptions(fields = {}) {
+  return normalizeText(getFieldValueByName(fields, EBAY_LISTING_CONDITIONS_FIELD));
 }
 
 function resolveListingDescription(fields = {}, cSpecificMap = null) {
@@ -470,11 +532,7 @@ async function fetchEbayContextByIpn(service, tableName, ipn) {
   const selectFields = [
     ...EBAY_LISTING_LOOKUP_KEY_FIELDS,
     EBAY_LISTING_TITLE_FIELD,
-    'Product Title',
-    'Product Title(New)',
     EBAY_LISTING_CONDITIONS_FIELD,
-    'c: partshunter203 ebay MOTORS conditions & options',
-    'Listing Conditions and Options',
     ...EBAY_LISTING_DESCRIPTION_FIELDS,
     LISTING_ITEM_SPECIFICS_FIELD,
     LISTING_C_SPECIFICS_FIELD
@@ -500,12 +558,7 @@ async function fetchEbayContextByIpn(service, tableName, ipn) {
     for (const row of records) {
       const fields = row?.fields || {};
       const cSpecificMap = parseListingCSpecificMap(fields);
-      const productTitle = firstNonEmptyField(fields, [
-        EBAY_LISTING_TITLE_FIELD,
-        'Product Title',
-        'Product Title(New)',
-        'Listing Title'
-      ]);
+      const productTitle = normalizeText(getFieldValueByName(fields, EBAY_LISTING_TITLE_FIELD));
       const listingConditionsAndOptions = resolveListingConditionsAndOptions(fields, cSpecificMap);
       const listingDescriptionRaw = resolveListingDescription(fields, cSpecificMap);
       const extraction = extractStrictFitmentBlock(listingDescriptionRaw);
@@ -660,11 +713,19 @@ function parseArgs(argv = []) {
     dryRun: !argv.includes('--execute'),
     ruleTypes: ['VF', 'VMF'],
     authContext: normalizeText(getArg('--auth-context') || process.env.PHASE4_GOOGLE_AUTH_CONTEXT || 'inventory'),
+    rulesTableName: normalizeText(
+      getArg('--rules-table') ||
+        getArg('--rules-drive-file') ||
+        process.env.PHASE4_RULES_TABLE ||
+        process.env.PHASE4_RULES_DRIVE_FILE ||
+        process.env.ITEM_SPECIFIC_RULES_DRIVE_FILE ||
+        DEFAULT_PHASE4_GLOBAL_DEFAULTS_TABLE
+    ),
     rulesDriveFile: normalizeText(
       getArg('--rules-drive-file') ||
         process.env.PHASE4_RULES_DRIVE_FILE ||
         process.env.ITEM_SPECIFIC_RULES_DRIVE_FILE ||
-        ''
+        'Rule Logic'
     ),
     globalDefaultsTable: normalizeText(
       getArg('--global-defaults-table') ||
@@ -715,7 +776,7 @@ function parseArgs(argv = []) {
         'phase4blite_v1'
     ),
     openaiApiKey: normalizeText(getArg('--openai-api-key') || process.env.OPENAI_API_KEY || ''),
-    openaiModel: normalizeText(getArg('--openai-model') || process.env.OPENAI_MODEL || 'gpt-5.4-mini'),
+    openaiModel: normalizeText(getArg('--openai-model') || process.env.OPENAI_MODEL || 'gpt-5.1'),
     openaiBaseUrl: normalizeText(getArg('--openai-base-url') || process.env.OPENAI_BASE_URL || ''),
     phase4BClickupListId: normalizeText(
       getArg('--phase4b-clickup-list-id') || process.env.PHASE4B_CLICKUP_LIST_ID || ''
@@ -744,54 +805,41 @@ function normalizeGlobalPrefix(prefixValue = '') {
   return match ? match[1] : raw;
 }
 
-async function loadGlobalDefaultsRuleSet(itemService, tableName) {
-  const rows = await fetchAllRecordsWithFallback(itemService, tableName, []);
-  const all = new Map();
-  const byPrefix = new Map();
-  let scannedRows = 0;
-  let loadedRules = 0;
-
-  for (const row of rows) {
-    scannedRows += 1;
-    const fields = row?.fields || {};
-    if (!isGlobalFixedRuleLabel(fields['Rule'])) continue;
-
-    const itemSpecificName = normalizeText(
-      firstNonEmptyField(fields, [
-        'Item Specific (eBay Download Only)',
-        'Item Specific(eBay Download Only)',
-        'Item Specific'
-      ])
-    );
-    const fixedValue = normalizeText(fields['(F) Value']);
-    if (!itemSpecificName || !fixedValue) continue;
-
-    const prefix = normalizeGlobalPrefix(fields['IPN Prefix']);
-    const ruleKey = normalizeCSpecificKey(itemSpecificName);
-    if (!ruleKey) continue;
-
-    const bucket = prefix === 'ALL'
-      ? all
-      : (() => {
-          if (!byPrefix.has(prefix)) byPrefix.set(prefix, new Map());
-          return byPrefix.get(prefix);
-        })();
-
-    if (!bucket.has(ruleKey)) {
-      bucket.set(ruleKey, {
-        fieldName: itemSpecificName,
-        value: fixedValue
-      });
-      loadedRules += 1;
-    }
+class MergedPrefixRuleMap extends Map {
+  constructor(allRules = new Map(), entries = []) {
+    super(entries);
+    this.allRules = allRules instanceof Map ? allRules : new Map();
   }
 
-  return {
-    all,
-    byPrefix,
-    scannedRows,
-    loadedRules
-  };
+  get(prefix) {
+    const merged = new Map(this.allRules);
+    const specific = super.get(prefix);
+    if (specific instanceof Map) {
+      for (const [fieldName, ruleMeta] of specific.entries()) {
+        merged.set(fieldName, ruleMeta);
+      }
+    }
+    return merged.size > 0 ? merged : undefined;
+  }
+}
+
+function buildLegacyFieldRuleMap(ruleEntries = new Map()) {
+  const out = new Map();
+  for (const [, ruleMeta] of ruleEntries instanceof Map ? ruleEntries.entries() : []) {
+    const fieldName = normalizeText(ruleMeta?.fieldName || '');
+    if (!fieldName || out.has(fieldName)) continue;
+    out.set(fieldName, {
+      fieldName,
+      ruleType: normalizeText(ruleMeta?.ruleType || '').toUpperCase(),
+      value: normalizeText(ruleMeta?.value || '')
+    });
+  }
+  return out;
+}
+
+async function loadGlobalDefaultsRuleSet(itemService, tableName) {
+  const resolvedTableName = resolveRulesLogicTableName(tableName);
+  return loadRulesLogicFixedRuleSet(itemService, resolvedTableName);
 }
 
 function resolveGlobalDefaultsForPrefix(ruleSet, listingPrefix = '') {
@@ -825,61 +873,100 @@ function loadPhaseConfigFromStore() {
   }
 }
 
-function extractDriveFileId(input) {
-  const text = normalizeText(input);
-  if (!text) return '';
-  if (/^[a-zA-Z0-9_-]{20,}$/.test(text)) return text;
-  const dMatch = text.match(/\/d\/([a-zA-Z0-9_-]{20,})/);
-  if (dMatch?.[1]) return dMatch[1];
-  const idMatch = text.match(/[?&]id=([a-zA-Z0-9_-]{20,})/);
-  if (idMatch?.[1]) return idMatch[1];
+function resolveCurrentInventorySheetConfig(stored = {}) {
+  return {
+    sheetId: normalizeText(process.env.GOOGLE_SHEET_ID || stored.sheetId),
+    tabName: normalizeText(process.env.GOOGLE_TAB_NAME || stored.tabName),
+    authContext: 'inventory'
+  };
+}
+
+function buildSheetRowObject(headers = [], row = []) {
+  const out = {};
+  for (let i = 0; i < headers.length; i += 1) {
+    const header = normalizeText(headers[i]);
+    if (!header) continue;
+    out[header] = row[i];
+  }
+  return out;
+}
+
+async function loadCurrentInventoryEvidenceMap(sheetConfig = {}) {
+  const sheetId = normalizeText(sheetConfig.sheetId);
+  const tabName = normalizeText(sheetConfig.tabName);
+  const authContext = normalizeText(sheetConfig.authContext || 'inventory') || 'inventory';
+
+  if (!sheetId || !tabName) {
+    return {
+      map: new Map(),
+      rowsScanned: 0,
+      matchedIpns: 0,
+      available: false,
+      reason: 'missing_sheet_config'
+    };
+  }
+
+  const values = await readSheetRows(sheetId, tabName, authContext);
+  const headers = Array.isArray(values?.[0]) ? values[0] : [];
+  const rows = Array.isArray(values) ? values.slice(1) : [];
+  const out = new Map();
+
+  for (const row of rows) {
+    const rowObject = buildSheetRowObject(headers, Array.isArray(row) ? row : []);
+    const ipn = normalizeText(rowObject.InventoryNumber).toUpperCase();
+    if (!ipn) continue;
+    const conditionsAndOptions = normalizeText(rowObject.ConditionsAndOptions);
+    const referenceNumber = normalizeText(rowObject.ReferenceNumber);
+    const interchangeNumber = normalizeText(rowObject.InterchangeNumber);
+    if (!conditionsAndOptions && !referenceNumber && !interchangeNumber) continue;
+    if (!out.has(ipn)) {
+      out.set(ipn, {
+        conditionsAndOptions,
+        referenceNumber,
+        interchangeNumber
+      });
+    }
+  }
+
+  return {
+    map: out,
+    rowsScanned: rows.length,
+    matchedIpns: out.size,
+    available: true,
+    reason: ''
+  };
+}
+
+function getFieldValueByName(fields = {}, candidates = []) {
+  if (!fields || typeof fields !== 'object') return '';
+  const names = Array.isArray(candidates) ? candidates : [candidates];
+  for (const candidate of names) {
+    if (Object.prototype.hasOwnProperty.call(fields, candidate)) return fields[candidate];
+    const target = normalizeText(candidate).toLowerCase();
+    for (const [key, value] of Object.entries(fields)) {
+      if (normalizeText(key).toLowerCase() === target) return value;
+    }
+  }
   return '';
 }
 
-async function loadWorkbookFromDrive(fileOrUrl, authContext = 'inventory') {
-  const REQUEST_TIMEOUT_MS = 90000;
-  const MAX_ATTEMPTS = 3;
-  const fileId = extractDriveFileId(fileOrUrl);
-  if (!fileId) {
-    throw new Error('Invalid Google Drive file ID/URL for rules workbook.');
-  }
-  if (!oauth2Service.isAuthenticated(authContext)) {
-    throw new Error(`Google account is not connected for auth context '${authContext}'.`);
-  }
+async function loadRulesFromAirtable(itemService, tableName, allowedRules = ['VF', 'VMF'], onProgress = () => {}) {
+  const resolvedTableName = resolveRulesLogicTableName(tableName);
+  const ruleSet = await loadRulesLogicRuleSet(itemService, resolvedTableName, allowedRules);
+  const allRules = buildLegacyFieldRuleMap(ruleSet.all);
+  const prefixEntries = Array.from((ruleSet.byPrefix || new Map()).entries()).map(([prefix, entries]) => [
+    prefix,
+    buildLegacyFieldRuleMap(entries)
+  ]);
 
-  const auth = oauth2Service.getAuthenticatedClient(authContext);
-  const drive = google.drive({ version: 'v3', auth });
-  let response = null;
-  let lastError = null;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    try {
-      response = await drive.files.get(
-        { fileId, alt: 'media' },
-        { responseType: 'arraybuffer', timeout: REQUEST_TIMEOUT_MS }
-      );
-      break;
-    } catch (error) {
-      lastError = error;
-      if (attempt >= MAX_ATTEMPTS) break;
-      const delayMs = 1200 * attempt;
-      await new Promise(resolve => setTimeout(resolve, delayMs));
-    }
-  }
-  if (!response) {
-    const detail =
-      lastError?.response?.data?.error?.message ||
-      lastError?.response?.data?.error ||
-      lastError?.message ||
-      String(lastError || 'Unknown Google Drive error');
-    throw new Error(
-      `Failed to download rules workbook from Google Drive after ${MAX_ATTEMPTS} attempts (timeout=${REQUEST_TIMEOUT_MS}ms): ${detail}`
-    );
-  }
-
-  const wb = new ExcelJS.Workbook();
-  const buffer = Buffer.from(response.data);
-  await wb.xlsx.load(buffer);
-  return { workbook: wb, fileId };
+  return {
+    all: allRules,
+    byPrefix: new MergedPrefixRuleMap(allRules, prefixEntries),
+    scannedRows: Number(ruleSet.scannedRows || 0),
+    loadedRules: Number(ruleSet.loadedRules || 0),
+    rowsLoaded: Number(ruleSet.rowsLoaded || 0),
+    tableName: resolvedTableName
+  };
 }
 
 async function fetchAllRecordsWithFallback(service, tableNameOrId, selectFields = []) {
@@ -928,65 +1015,6 @@ async function fetchAllRecordsWithFallbackAndProgress(
   }
 }
 
-function parseAllowedValues(raw) {
-  const text = normalizeText(raw);
-  if (!text) return [];
-  return text
-    .split(/[\n|;,]+/)
-    .map(item => normalizeText(item))
-    .filter(Boolean);
-}
-
-function parseLogicWorksheet(ws, sheetName, allowedRules = ['VF', 'VMF']) {
-  if (!ws) {
-    throw new Error(`Rules sheet '${sheetName}' not found.`);
-  }
-
-  const header = ws.getRow(1).values.slice(1).map(value => normalizeText(value).toLowerCase());
-  const idxPrefix = header.indexOf('ipn prefix');
-  const idxField = header.indexOf('item specific');
-  const idxRule = header.indexOf('rule');
-  const idxAllowed = header.findIndex(name => name.includes('allowed') || name.includes('valid value'));
-  const idxFormat = header.findIndex(name => name.includes('format'));
-
-  if (idxPrefix < 0 || idxField < 0 || idxRule < 0) {
-    throw new Error(`Rules sheet '${sheetName}' missing required columns.`);
-  }
-
-  const byPrefix = new Map();
-  let scannedRows = 0;
-
-  const allowed = new Set((allowedRules || []).map(value => normalizeText(value).toUpperCase()).filter(Boolean));
-  for (let r = 2; r <= ws.rowCount; r += 1) {
-    const row = ws.getRow(r).values.slice(1);
-    const prefix = normalizeText(row[idxPrefix]);
-    const fieldName = normalizeText(row[idxField]);
-    const rule = normalizeText(row[idxRule]).toUpperCase();
-    if (!prefix && !fieldName && !rule) continue;
-    scannedRows += 1;
-    if (!allowed.has(rule)) continue;
-    if (!/^\d{3}$/.test(prefix)) continue;
-    if (!fieldName.startsWith('C:')) continue;
-
-    const allowedRaw =
-      (idxAllowed >= 0 ? row[idxAllowed] : '') || (idxFormat >= 0 ? row[idxFormat] : '');
-    const allowedValues = parseAllowedValues(allowedRaw);
-
-    if (!byPrefix.has(prefix)) byPrefix.set(prefix, new Map());
-    if (!byPrefix.get(prefix).has(fieldName)) {
-      byPrefix.get(prefix).set(fieldName, {
-        ruleType: rule,
-        allowedValues
-      });
-    }
-  }
-
-  return {
-    byPrefix,
-    scannedRows
-  };
-}
-
 async function processWithConcurrency(items = [], concurrency = 4, handler = async () => {}, onProgress = () => {}) {
   const total = items.length;
   if (total === 0) return;
@@ -1033,6 +1061,36 @@ function extractMasterPartsContext(fields = {}) {
   }
 
   return context;
+}
+
+function buildVmfMasterPartsContext(currentInventoryEvidence = null) {
+  const context = {};
+  const conditionsAndOptions = normalizeText(currentInventoryEvidence?.conditionsAndOptions);
+  const referenceNumber = normalizeText(currentInventoryEvidence?.referenceNumber);
+  const interchangeNumber = normalizeText(currentInventoryEvidence?.interchangeNumber);
+
+  if (conditionsAndOptions) {
+    context['Current Inventory - Condition and Options'] = conditionsAndOptions;
+  }
+  if (referenceNumber) {
+    context['Published Reference Number'] = referenceNumber;
+  }
+  if (interchangeNumber) {
+    context['Published Partslink / Interchange Reference'] = interchangeNumber;
+  }
+  return context;
+}
+
+function buildVmfFieldInstructions(fieldName = '') {
+  const safeField = normalizeText(fieldName) || 'the target field';
+  return [
+    `Resolve '${safeField}' for rule type VMF.`,
+    "Use only 'Current Inventory - Condition and Options', 'Published Reference Number', and 'Published Partslink / Interchange Reference' from the Current Inventory sheet plus the exact eBay Listings (API) columns 'Title' and 'Conditions & Options'.",
+    'Use the IPN as the primary lookup key when deriving or web-searching the answer.',
+    'Ignore any existing value equal to Does not apply.',
+    'Do not use listing description, existing listing item specifics, or Item Specifics - All C values as evidence for VMF.',
+    'If the evidence does not support a confident answer, return empty value and low confidence.'
+  ].join(' ');
 }
 
 function summarizeContext(context = {}, maxPairs = 12) {
@@ -1856,6 +1914,12 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
       process.env.ITEM_SPECIFICS_BASE_ID ||
       stored.itemSpecificsBaseId
   );
+  const rulesLogicBaseId = normalizeText(
+    process.env.AIRTABLE_RULES_LOGIC_BASE_ID ||
+      process.env.RULES_LOGIC_BASE_ID ||
+      stored.rulesLogicBaseId ||
+      masterBaseId
+  );
   const clickupToken = normalizeText(process.env.CLICKUP_TOKEN || stored.clickupToken);
   const clickupListId = normalizeText(
     args.phase4BClickupListId ||
@@ -1863,13 +1927,15 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
       stored.phase4BClickupListId
   );
   const openaiApiKey = normalizeText(args.openaiApiKey || stored.openaiApiKey || '');
-  const openaiModel = normalizeText(args.openaiModel || stored.openaiModel || 'gpt-5.4-mini');
+  const openaiModel = normalizeText(args.openaiModel || stored.openaiModel || 'gpt-5.1');
   const openaiBaseUrl = normalizeText(args.openaiBaseUrl || stored.openaiBaseUrl || '');
+  const rulesTableName = resolveRulesLogicTableName(args.rulesTableName, args.rulesDriveFile);
+  const currentInventorySheetConfig = resolveCurrentInventorySheetConfig(stored);
 
   if (!airtableToken) throw new Error('Missing AIRTABLE_TOKEN.');
   if (!masterBaseId) throw new Error('Missing AIRTABLE_BASE_ID (Master base).');
   if (!itemSpecificsBaseId) throw new Error('Missing item specifics base ID (AIRTABLE_ITEM_SPECIFICS_BASE_ID).');
-  if (!args.rulesDriveFile) throw new Error('Missing rules drive file. Provide --rules-drive-file=<FILE_ID_OR_URL>.');
+  if (!rulesTableName) throw new Error('Missing rules table name. Provide --rules-table=<TABLE_NAME>.');
   if (!openaiApiKey) throw new Error('Missing OpenAI API key for Phase 4B-lite.');
   const hasClickupConfig = Boolean(clickupToken && clickupListId);
   if (!args.dryRun && !clickupToken) throw new Error('Missing ClickUp token for VMF low-confidence tasks.');
@@ -1880,23 +1946,59 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
   emitProgress(progressCallback, {
     stage: 'phase4blite_load_rules',
     percent: 10,
-    message: 'Loading VF/VMF rules workbook from Google Drive...'
+    message: 'Loading VF/VMF rules from Airtable...'
   });
 
   let rulesByPrefix;
   let logicRowsScanned = 0;
   let rulesSource = '';
-  const { workbook, fileId } = await loadWorkbookFromDrive(args.rulesDriveFile, args.authContext);
+  const rulesService = new AirtableService({
+    token: airtableToken,
+    baseId: rulesLogicBaseId
+  });
+  const parsed = await loadRulesFromAirtable(rulesService, rulesTableName, ['VF', 'VMF']);
   emitProgress(progressCallback, {
     stage: 'phase4blite_load_rules',
     percent: 12,
-    message: `VF/VMF rules workbook loaded from Google Drive (fileId=${fileId}). Parsing Logic sheet...`
+    message: `VF/VMF rules loaded from Airtable Rules Logic table '${parsed.tableName || rulesTableName}'.`
   });
-  const ws = workbook.getWorksheet(args.logicSheetName);
-  const parsed = parseLogicWorksheet(ws, args.logicSheetName);
   rulesByPrefix = parsed.byPrefix;
   logicRowsScanned = parsed.scannedRows;
-  rulesSource = `google_drive:${fileId}`;
+  rulesSource = `airtable:${parsed.tableName || rulesTableName}`;
+
+  let currentInventoryEvidenceByIpn = new Map();
+  emitProgress(progressCallback, {
+    stage: 'phase4blite_load_master',
+    percent: 16,
+    message: 'Loading Current Inventory sheet context for VMF sourcing...'
+  });
+  try {
+    const currentInventoryResult = await loadCurrentInventoryEvidenceMap(currentInventorySheetConfig);
+    currentInventoryEvidenceByIpn =
+      currentInventoryResult.map instanceof Map ? currentInventoryResult.map : new Map();
+    if (currentInventoryResult.available) {
+      emitProgress(progressCallback, {
+        stage: 'phase4blite_load_master',
+        percent: 17,
+        message:
+          `Current Inventory VMF source ready: sheet='${currentInventorySheetConfig.tabName}', ` +
+          `rows=${currentInventoryResult.rowsScanned}, matchedIpns=${currentInventoryResult.matchedIpns}.`
+      });
+    } else {
+      emitProgress(progressCallback, {
+        stage: 'phase4blite_load_master',
+        percent: 17,
+        message:
+          `Current Inventory VMF source unavailable: ${currentInventoryResult.reason || 'not configured'}.`
+      });
+    }
+  } catch (error) {
+    emitProgress(progressCallback, {
+      stage: 'phase4blite_load_master',
+      percent: 17,
+      message: `Current Inventory VMF source failed: ${error.message}`
+    });
+  }
 
   const aiService = new Phase4AiEvaluatorService({
     apiKey: openaiApiKey,
@@ -2060,15 +2162,15 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
       percent: 19,
       message: `Loading listing-driven IPN scope from '${ebayListingsTableName}'...`
     });
-    const listingScopeSelectFields = [...EBAY_LISTING_LOOKUP_KEY_FIELDS, LISTING_C_SPECIFICS_FIELD];
     let scopeLoaded = false;
-    for (const service of [masterService, itemService]) {
+    const scopeErrors = [];
+    for (const { label, service } of [{ label: 'master base', service: masterService }]) {
       try {
         let lastScopeLoadProgressAt = Date.now();
         const listingRows = await fetchAllRecordsWithFallbackAndProgress(
           service,
           ebayListingsTableName,
-          listingScopeSelectFields,
+          [],
           state => {
             const now = Date.now();
             if (!state?.hasMore || now - lastScopeLoadProgressAt >= 800) {
@@ -2099,14 +2201,16 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
         );
         scopeLoaded = true;
         break;
-      } catch (_) {
+      } catch (error) {
+        scopeErrors.push(`${label}: ${formatAirtableError(error)}`);
         continue;
       }
     }
     if (!scopeLoaded) {
+      const details = scopeErrors.length > 0 ? ` Details: ${scopeErrors.join(' | ')}` : '';
       throw new Error(
         `Unable to build listing-driven IPN scope from '${ebayListingsTableName}'. ` +
-          `Ensure the eBay listings table exists and is accessible in configured Airtable bases.`
+          `Ensure the eBay listings table exists and is accessible in configured Airtable bases.${details}`
       );
     }
     emitProgress(progressCallback, {
@@ -2123,7 +2227,8 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
     ruleTypes: args.ruleTypes,
     rulesSource,
     authContext: args.authContext,
-    rulesDriveFile: args.rulesDriveFile || '',
+    rulesTableName,
+    rulesDriveFile: rulesTableName,
     logicSheetName: args.logicSheetName,
     logicRowsScanned,
     openaiModel,
@@ -2174,6 +2279,8 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
     vmfFieldsEvaluated: 0,
     vmfFieldsUpdated: 0,
     vmfFixedLockedSkipped: 0,
+    vmfPreviouslyFixedReused: 0,
+    vmfDoesNotApplyIgnored: 0,
     vmfLowConfidenceTasksCreated: 0,
     vmfLowConfidenceTasksUpdated: 0,
     vmfLowConfidenceTasksSkippedExisting: 0,
@@ -2227,6 +2334,7 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
     const table = routableTables[i];
     const tableName = normalizeText(table?.name);
     const tableId = normalizeText(table?.id);
+    const tableFieldNames = tableFieldsByName.get(tableName.toLowerCase()) || new Set();
     const prefix = parsePrefixFromTableName(tableName);
     const prefixListingsScopeIpns = listingsScopeByPrefix.get(prefix) || new Set();
     if (!tableId || !prefix) continue;
@@ -2339,7 +2447,7 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
         continue;
       }
       const context = extractMasterPartsContext(master.fields || {});
-      if (Object.keys(context).length === 0) continue;
+      const vmfContext = buildVmfMasterPartsContext(currentInventoryEvidenceByIpn.get(ipn));
       const ebayContext = (await getEbayContextForIpn(ipn)) || {};
       summary.ebayContextLookupCount = ebayContextStats.lookups;
       summary.ebayContextLookupHits = ebayContextStats.lookupHits;
@@ -2366,20 +2474,44 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
 
       for (const [fieldName, ruleMeta] of applicableRules.entries()) {
         const ruleType = normalizeText(ruleMeta?.ruleType).toUpperCase();
-        if (isFieldFixedLocked(rowFields, fieldName)) {
+        const rawCurrentValue = normalizeText(rowFields[fieldName]);
+        const currentValue =
+          ruleType === 'VMF' && isDoesNotApply(rawCurrentValue) ? '' : rawCurrentValue;
+        const fixedLocked = isFieldFixedLocked(rowFields, fieldName);
+        if (ruleType === 'VMF' && rawCurrentValue && isDoesNotApply(rawCurrentValue)) {
+          summary.vmfDoesNotApplyIgnored += 1;
+        }
+        if (fixedLocked && !(ruleType === 'VMF' && rawCurrentValue && isDoesNotApply(rawCurrentValue))) {
           if (ruleType === 'VF') summary.vfFixedLockedSkipped += 1;
-          if (ruleType === 'VMF') summary.vmfFixedLockedSkipped += 1;
+          if (ruleType === 'VMF') {
+            summary.vmfFixedLockedSkipped += 1;
+            if (currentValue) {
+              summary.vmfPreviouslyFixedReused += 1;
+            }
+          }
           continue;
         }
-        if (!isBlankCell(rowFields[fieldName])) continue;
+        if (ruleType === 'VMF') {
+          if (!isBlankCell(currentValue)) continue;
+        } else if (!isBlankCell(rowFields[fieldName])) {
+          continue;
+        }
 
         if (ruleType === 'VF') {
+          if (Object.keys(context).length === 0) continue;
           if (isDotNumberIpn(ipn)) {
             summary.vfDotNumberSkipped += 1;
             continue;
           }
           summary.vfFieldsEvaluated += 1;
         } else if (ruleType === 'VMF') {
+          if (
+            Object.keys(vmfContext).length === 0 &&
+            !normalizeText(ebayContext.productTitle) &&
+            !normalizeText(ebayContext.listingConditionsAndOptions)
+          ) {
+            continue;
+          }
           summary.vmfFieldsEvaluated += 1;
         } else {
           continue;
@@ -2391,13 +2523,15 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
           tableName,
           fieldName,
           ruleType,
-          context,
-          allowedValues: Array.isArray(ruleMeta?.allowedValues) ? ruleMeta.allowedValues : [],
+          context: ruleType === 'VMF' ? vmfContext : context,
           listingTitle: normalizeText(ebayContext.productTitle),
-          listingDescription: '',
+          listingDescription: ruleType === 'VMF' ? '' : normalizeText(ebayContext.listingDescription),
           listingConditionsAndOptions: normalizeText(ebayContext.listingConditionsAndOptions),
-          listingItemSpecifics: '',
-          listingItemSpecificsAllCValuesRelevantToItem: ''
+          listingItemSpecifics: ruleType === 'VMF' ? '' : normalizeText(ebayContext.listingItemSpecifics),
+          listingItemSpecificsAllCValuesRelevantToItem: normalizeText(
+            ruleType === 'VMF' ? '' : ebayContext.listingItemSpecificsAllCValuesRelevantToItem
+          ),
+          fieldInstructions: ruleType === 'VMF' ? buildVmfFieldInstructions(fieldName) : ''
         });
       }
     }
@@ -2422,13 +2556,13 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
       fieldName: candidate.fieldName,
       ruleType: candidate.ruleType,
       masterPartsData: candidate.context,
-      allowedValues: candidate.allowedValues,
       listingTitle: candidate.listingTitle,
       listingDescription: candidate.listingDescription,
       listingConditionsAndOptions: candidate.listingConditionsAndOptions,
       listingItemSpecifics: candidate.listingItemSpecifics,
       listingItemSpecificsAllCValuesRelevantToItem:
-        candidate.listingItemSpecificsAllCValuesRelevantToItem
+        candidate.listingItemSpecificsAllCValuesRelevantToItem,
+      fieldInstructions: candidate.fieldInstructions
     }));
 
     const batchFirstPass = await aiService.evaluateFieldChatBatch(evaluationPayloads, {
@@ -2476,16 +2610,21 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
         webSearchUsed: false,
         webSources: []
       };
-      const candidateValue = enforceAllowedValue(
-        normalizeText(aiResult?.value),
-        candidate.allowedValues
-      );
+      const rawCandidateValue = normalizeEvaluatedValue(aiResult?.value);
+      const candidateValue =
+        candidate.ruleType === 'VMF' && isDoesNotApply(rawCandidateValue) ? '' : rawCandidateValue;
       const confidence = Number(aiResult?.confidence || 0);
       const isHighConfidence = candidateValue && confidence >= LOW_CONFIDENCE_THRESHOLD;
 
       if (isHighConfidence) {
         if (!updatesByRecord.has(candidate.rowId)) updatesByRecord.set(candidate.rowId, {});
         updatesByRecord.get(candidate.rowId)[candidate.fieldName] = candidateValue;
+        if (candidate.ruleType === 'VMF') {
+          Object.assign(
+            updatesByRecord.get(candidate.rowId),
+            buildFixedLockFields(tableFieldNames, candidate.fieldName)
+          );
+        }
         const existing = updateRuleCountByRecord.get(candidate.rowId) || { vf: 0, vmf: 0 };
         if (candidate.ruleType === 'VF') existing.vf += 1;
         if (candidate.ruleType === 'VMF') existing.vmf += 1;
@@ -2527,13 +2666,13 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
         fieldName: candidate.fieldName,
         ruleType: candidate.ruleType,
         masterPartsData: candidate.context,
-        allowedValues: candidate.allowedValues,
         listingTitle: candidate.listingTitle,
         listingDescription: candidate.listingDescription,
         listingConditionsAndOptions: candidate.listingConditionsAndOptions,
         listingItemSpecifics: candidate.listingItemSpecifics,
         listingItemSpecificsAllCValuesRelevantToItem:
-          candidate.listingItemSpecificsAllCValuesRelevantToItem
+          candidate.listingItemSpecificsAllCValuesRelevantToItem,
+        fieldInstructions: candidate.fieldInstructions
       }));
       let webResultsByRequestId = new Map();
       try {
@@ -2571,10 +2710,9 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
         const candidate = pendingWebCandidates[p];
         const requestId = webPayloads[p].requestId;
         const webResult = webResultsByRequestId.get(requestId) || null;
-        const webValue = enforceAllowedValue(
-          normalizeText(webResult?.value),
-          candidate.allowedValues
-        );
+        const rawWebValue = normalizeEvaluatedValue(webResult?.value);
+        const webValue =
+          candidate.ruleType === 'VMF' && isDoesNotApply(rawWebValue) ? '' : rawWebValue;
         const webConfidence = Number(webResult?.confidence || 0);
         const useWebValue = webValue && webConfidence >= LOW_CONFIDENCE_THRESHOLD;
 
@@ -2591,6 +2729,12 @@ async function runPhase4BLite(options = {}, progressCallback = () => {}) {
         if (useWebValue) {
           if (!updatesByRecord.has(candidate.rowId)) updatesByRecord.set(candidate.rowId, {});
           updatesByRecord.get(candidate.rowId)[candidate.fieldName] = webValue;
+          if (candidate.ruleType === 'VMF') {
+            Object.assign(
+              updatesByRecord.get(candidate.rowId),
+              buildFixedLockFields(tableFieldNames, candidate.fieldName)
+            );
+          }
           const existing = updateRuleCountByRecord.get(candidate.rowId) || { vf: 0, vmf: 0 };
           if (candidate.ruleType === 'VF') existing.vf += 1;
           if (candidate.ruleType === 'VMF') existing.vmf += 1;
@@ -2718,10 +2862,17 @@ async function runPhase4BWritebackOnly(options = {}, progressCallback = () => {}
   const stored = loadPhaseConfigFromStore();
 
   const airtableToken = normalizeText(process.env.AIRTABLE_TOKEN || stored.airtableToken);
+  const masterBaseId = normalizeText(process.env.AIRTABLE_BASE_ID || stored.airtableBaseId);
   const itemSpecificsBaseId = normalizeText(
     process.env.AIRTABLE_ITEM_SPECIFICS_BASE_ID ||
       process.env.ITEM_SPECIFICS_BASE_ID ||
       stored.itemSpecificsBaseId
+  );
+  const rulesLogicBaseId = normalizeText(
+    process.env.AIRTABLE_RULES_LOGIC_BASE_ID ||
+      process.env.RULES_LOGIC_BASE_ID ||
+      stored.rulesLogicBaseId ||
+      masterBaseId
   );
   const clickupToken = normalizeText(process.env.CLICKUP_TOKEN || stored.clickupToken);
   const clickupListId = normalizeText(
@@ -2820,10 +2971,17 @@ async function runPhase4CMFWritebackOnly(options = {}, progressCallback = () => 
   const stored = loadPhaseConfigFromStore();
 
   const airtableToken = normalizeText(process.env.AIRTABLE_TOKEN || stored.airtableToken);
+  const masterBaseId = normalizeText(process.env.AIRTABLE_BASE_ID || stored.airtableBaseId);
   const itemSpecificsBaseId = normalizeText(
     process.env.AIRTABLE_ITEM_SPECIFICS_BASE_ID ||
       process.env.ITEM_SPECIFICS_BASE_ID ||
       stored.itemSpecificsBaseId
+  );
+  const rulesLogicBaseId = normalizeText(
+    process.env.AIRTABLE_RULES_LOGIC_BASE_ID ||
+      process.env.RULES_LOGIC_BASE_ID ||
+      stored.rulesLogicBaseId ||
+      masterBaseId
   );
   const clickupToken = normalizeText(process.env.CLICKUP_TOKEN || stored.clickupToken);
   const clickupListId = normalizeText(
@@ -2922,6 +3080,12 @@ async function runPhase4CMF(options = {}, progressCallback = () => {}) {
       process.env.ITEM_SPECIFICS_BASE_ID ||
       stored.itemSpecificsBaseId
   );
+  const rulesLogicBaseId = normalizeText(
+    process.env.AIRTABLE_RULES_LOGIC_BASE_ID ||
+      process.env.RULES_LOGIC_BASE_ID ||
+      stored.rulesLogicBaseId ||
+      masterBaseId
+  );
   const clickupToken = normalizeText(process.env.CLICKUP_TOKEN || stored.clickupToken);
   const clickupListId = normalizeText(
     args.phase4CClickupListId ||
@@ -2946,22 +3110,25 @@ async function runPhase4CMF(options = {}, progressCallback = () => {}) {
       stored.phase4BClickupOpenStatus ||
       'To Do'
   );
+  const rulesTableName = resolveRulesLogicTableName(args.rulesTableName, args.rulesDriveFile, DEFAULT_PHASE4_GLOBAL_DEFAULTS_TABLE);
 
   if (!airtableToken) throw new Error('Missing AIRTABLE_TOKEN.');
   if (!itemSpecificsBaseId) throw new Error('Missing item specifics base ID (AIRTABLE_ITEM_SPECIFICS_BASE_ID).');
-  if (!args.rulesDriveFile) throw new Error('Missing rules drive file. Provide --rules-drive-file=<FILE_ID_OR_URL>.');
+  if (!rulesTableName) throw new Error('Missing rules table name. Provide --rules-table=<TABLE_NAME>.');
   if (!clickupToken) throw new Error('Missing ClickUp token for Phase 4C MF tasks.');
   if (!clickupListId) throw new Error('Missing Phase 4C ClickUp List ID for MF tasks.');
 
   emitProgress(progressCallback, {
     stage: 'phase4cmf_load_rules',
     percent: 10,
-    message: 'Loading MF rules workbook from Google Drive...'
+    message: 'Loading MF rules from Airtable...'
   });
 
-  const { workbook, fileId } = await loadWorkbookFromDrive(args.rulesDriveFile, args.authContext);
-  const ws = workbook.getWorksheet(args.logicSheetName);
-  const parsed = parseLogicWorksheet(ws, args.logicSheetName, ['MF']);
+  const rulesService = new AirtableService({
+    token: airtableToken,
+    baseId: rulesLogicBaseId
+  });
+  const parsed = await loadRulesFromAirtable(rulesService, rulesTableName, ['MF']);
   const rulesByPrefix = parsed.byPrefix;
 
   const schemaService = new AirtableSchemaService({
@@ -3008,14 +3175,15 @@ async function runPhase4CMF(options = {}, progressCallback = () => {}) {
       message: `Loading listing-driven IPN scope from '${listingsTableName}'...`
     });
     let scopeLoaded = false;
-    const listingScopeServices = masterBaseService ? [masterBaseService, itemService] : [itemService];
-    for (const service of listingScopeServices) {
+    const scopeErrors = [];
+    const listingScopeServices = masterBaseService ? [{ label: 'master base', service: masterBaseService }] : [];
+    for (const { label, service } of listingScopeServices) {
       try {
         let lastListingScopeHeartbeatAt = Date.now();
         const listingRows = await fetchAllRecordsWithFallbackAndProgress(
           service,
           listingsTableName,
-          [...EBAY_LISTING_IPN_FIELDS, LISTING_C_SPECIFICS_FIELD],
+          [],
           state => {
             const now = Date.now();
             if (!state?.hasMore || now - lastListingScopeHeartbeatAt >= 800) {
@@ -3044,14 +3212,16 @@ async function runPhase4CMF(options = {}, progressCallback = () => {}) {
         listingsScopeIpns = allowedListingIpnSet.size;
         scopeLoaded = true;
         break;
-      } catch (_) {
+      } catch (error) {
+        scopeErrors.push(`${label}: ${formatAirtableError(error)}`);
         continue;
       }
     }
     if (!scopeLoaded) {
+      const details = scopeErrors.length > 0 ? ` Details: ${scopeErrors.join(' | ')}` : '';
       throw new Error(
         `Unable to build listing-driven IPN scope from '${listingsTableName}'. ` +
-          `Ensure eBay listings table is accessible in configured Airtable bases.`
+          `Ensure eBay listings table is accessible in configured Airtable bases.${details}`
       );
     }
     emitProgress(progressCallback, {
@@ -3079,7 +3249,7 @@ async function runPhase4CMF(options = {}, progressCallback = () => {}) {
 
   const summary = {
     dryRun: Boolean(args.dryRun),
-    rulesSource: `google_drive:${fileId}`,
+    rulesSource: `airtable:${rulesTableName}`,
     listingsTable: listingsTableName,
     restrictToListingsPrefixIpns: Boolean(args.restrictToListingsPrefixIpns),
     listingsScopePrefixes: listingsScopeByPrefix.size,
@@ -3410,6 +3580,12 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
       process.env.ITEM_SPECIFICS_BASE_ID ||
       stored.itemSpecificsBaseId
   );
+  const rulesLogicBaseId = normalizeText(
+    process.env.AIRTABLE_RULES_LOGIC_BASE_ID ||
+      process.env.RULES_LOGIC_BASE_ID ||
+      stored.rulesLogicBaseId ||
+      masterBaseId
+  );
   const masterTable = normalizeText(
     process.env.AIRTABLE_MASTER_TABLE || stored.airtableMasterTable || 'Master Parts Table'
   );
@@ -3420,15 +3596,18 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
       DEFAULT_EBAY_LISTINGS_TABLE
   );
   const openaiApiKey = normalizeText(args.openaiApiKey || stored.openaiApiKey || '');
-  const openaiModel = normalizeText(args.openaiModel || stored.openaiModel || 'gpt-5.4-mini');
+  const openaiModel = normalizeText(args.openaiModel || stored.openaiModel || 'gpt-5.1');
   const openaiBaseUrl = normalizeText(args.openaiBaseUrl || stored.openaiBaseUrl || '');
-  const globalDefaultsTable = normalizeText(
+  const globalDefaultsTable = resolveRulesLogicTableName(
     args.phase4GlobalDefaultsTable ||
       args.globalDefaultsTable ||
+      args.rulesTableName ||
+      args.rulesDriveFile ||
       stored.phase4GlobalDefaultsTable ||
       process.env.PHASE4_GLOBAL_DEFAULTS_TABLE ||
       DEFAULT_PHASE4_GLOBAL_DEFAULTS_TABLE
   );
+  const rulesTableName = resolveRulesLogicTableName(args.rulesTableName, args.rulesDriveFile, globalDefaultsTable);
   const requestedIpnSet = parseIpnSet(args.phase4DTestIpn);
   const requestedIpnLabel = requestedIpnSet.size > 0 ? Array.from(requestedIpnSet).join(', ') : '';
 
@@ -3437,18 +3616,20 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
   if (!itemSpecificsBaseId) {
     throw new Error('Missing item specifics base ID (AIRTABLE_ITEM_SPECIFICS_BASE_ID) for global defaults enforcement.');
   }
-  if (!args.rulesDriveFile) throw new Error('Missing rules drive file. Provide --rules-drive-file=<FILE_ID_OR_URL>.');
+  if (!rulesTableName) throw new Error('Missing rules table name. Provide --rules-table=<TABLE_NAME>.');
   if (!openaiApiKey) throw new Error('Missing OpenAI API key for Phase 4D.');
 
   emitProgress(progressCallback, {
     stage: 'phase4d_load_rules',
     percent: 8,
-    message: 'Loading listing-only rules workbook from Google Drive...'
+    message: `Loading listing-only rules from Airtable Rules Logic table (base=${rulesLogicBaseId})...`
   });
 
-  const { workbook, fileId } = await loadWorkbookFromDrive(args.rulesDriveFile, args.authContext);
-  const ws = workbook.getWorksheet(args.logicSheetName);
-  const parsed = parseLogicWorksheet(ws, args.logicSheetName, ['FSV', 'V1', 'V2', 'VB']);
+  const rulesService = new AirtableService({
+    token: airtableToken,
+    baseId: rulesLogicBaseId
+  });
+  const parsed = await loadRulesFromAirtable(rulesService, rulesTableName, ['FSV', 'V1', 'V2', 'VB']);
   const rulesByPrefix = parsed.byPrefix;
 
   const schemaService = new AirtableSchemaService({
@@ -3486,7 +3667,7 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
     percent: 12,
     message: `Loading global defaults from '${globalDefaultsTable}'...`
   });
-  const globalDefaultsRuleSet = await loadGlobalDefaultsRuleSet(itemSpecificsService, globalDefaultsTable);
+  const globalDefaultsRuleSet = await loadGlobalDefaultsRuleSet(rulesService, globalDefaultsTable);
   emitProgress(progressCallback, {
     stage: 'phase4d_load_rules',
     percent: 13,
@@ -3575,8 +3756,6 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
     ...EBAY_LISTING_IPN_FIELDS,
     EBAY_LISTING_TITLE_FIELD,
     EBAY_LISTING_CONDITIONS_FIELD,
-    'c: partshunter203 ebay MOTORS conditions & options',
-    'Listing Conditions and Options',
     ...EBAY_LISTING_DESCRIPTION_FIELDS,
     LISTING_ITEM_SPECIFICS_FIELD,
     LISTING_C_SPECIFICS_FIELD
@@ -3636,8 +3815,9 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
 
   const summary = {
     dryRun: Boolean(args.dryRun),
-    rulesSource: `google_drive:${fileId}`,
-    rulesDriveFile: args.rulesDriveFile || '',
+    rulesSource: `airtable:${args.rulesTableName || args.rulesDriveFile || ''}`,
+    rulesTableName: rulesTableName,
+    rulesDriveFile: args.rulesTableName || args.rulesDriveFile || '',
     listingsTable: effectiveListingsTableName,
     testIpn: requestedIpnLabel,
     listingsScanned: listingsRows.length,
@@ -3654,6 +3834,9 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
     skippedNoPrefixRules: 0,
     masterPartsMissing: 0,
     listingFieldsCreated: 0,
+    rulesLogicSpecificsFilteredRows: 0,
+    rulesLogicSpecificsSkippedFields: 0,
+    rulesLogicSpecificsManualOverrideSkipped: 0,
     globalDefaultsTable,
     globalDefaultsRulesLoaded: Number(globalDefaultsRuleSet.loadedRules || 0),
     globalDefaultsRowsScanned: Number(globalDefaultsRuleSet.scannedRows || 0),
@@ -3701,6 +3884,16 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
       summary.sampleSkips.push(message);
     }
   };
+  const rulesLogicAllowlistByPrefix = new Map();
+  const getRulesLogicAllowlistForPrefix = async prefix => {
+    const key = normalizeText(prefix).toUpperCase();
+    if (rulesLogicAllowlistByPrefix.has(key)) {
+      return rulesLogicAllowlistByPrefix.get(key);
+    }
+    const context = await loadRulesLogicAllowlist(rulesService, rulesTableName, prefix);
+    rulesLogicAllowlistByPrefix.set(key, context);
+    return context;
+  };
 
   for (let i = 0; i < listingsRows.length; i += 1) {
     const row = listingsRows[i];
@@ -3726,7 +3919,68 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
         continue;
       }
     }
+    if (!ipn) {
+      summary.skippedMissingIpn += 1;
+      const availableFields = Object.keys(listingFields || {})
+        .map(name => normalizeText(name))
+        .filter(Boolean)
+        .slice(0, 12)
+        .join(', ');
+      pushSkipSample(
+        `skip=missing_ipn record='${recordKey || recordId}' fields='${availableFields || 'none'}'`
+      );
+      continue;
+    }
     const listingPrefix = parsePrefixFromIpn(ipn);
+    const itemSpecificsManualOverride =
+      isManualOverrideForField(listingFields, LISTING_ITEM_SPECIFICS_FIELD) ||
+      isManualOverrideForField(listingFields, LISTING_C_SPECIFICS_FIELD);
+    if (itemSpecificsManualOverride) {
+      summary.rulesLogicSpecificsManualOverrideSkipped += 1;
+      pushSkipSample(`skip=rules_logic_manual_override record='${recordKey || recordId}' ipn='${ipn}'`);
+    } else {
+      const allowlistContext = await getRulesLogicAllowlistForPrefix(listingPrefix);
+      const filteredSpecifics = filterListingSpecificMapsByRulesLogic(
+        listingItemSpecificsMap,
+        listingCSpecificMap,
+        allowlistContext
+      );
+      if (filteredSpecifics.skippedNames.length > 0) {
+        summary.rulesLogicSpecificsSkippedFields += filteredSpecifics.skippedNames.length;
+        pushSkipSample(
+          `rules_logic_filtered record='${recordKey || recordId}' ipn='${ipn}' prefix='${listingPrefix || 'ALL'}' skipped='${filteredSpecifics.skippedNames.slice(0, 8).join(', ')}'`
+        );
+      }
+      listingItemSpecificsMap = filteredSpecifics.nextItemSpecificsMap;
+      listingCSpecificMap = filteredSpecifics.nextCSpecificMap;
+      itemSpecificsMapByRecordId.set(recordId, listingItemSpecificsMap);
+      cSpecificMapByRecordId.set(recordId, listingCSpecificMap);
+      listingFields[LISTING_ITEM_SPECIFICS_FIELD] = filteredSpecifics.itemSpecificsSerialized;
+      listingFields[LISTING_C_SPECIFICS_FIELD] = filteredSpecifics.cSpecificsSerialized;
+      if (filteredSpecifics.itemSpecificsChanged || filteredSpecifics.cSpecificsChanged) {
+        summary.rulesLogicSpecificsFilteredRows += 1;
+        if (!args.dryRun) {
+          const updateFields = {
+            [LISTING_ITEM_SPECIFICS_FIELD]: filteredSpecifics.itemSpecificsSerialized,
+            [LISTING_C_SPECIFICS_FIELD]: filteredSpecifics.cSpecificsSerialized
+          };
+          const writeResult = await patchTableRecords(
+            airtableService,
+            effectiveListingsTableId,
+            [{ id: recordId, fields: updateFields }]
+          );
+          if (writeResult.updatedRecords <= 0 || writeResult.errors.length > 0) {
+            if (summary.errors.length < args.sampleLimit) {
+              summary.errors.push(
+                `Rules Logic specifics cleanup failed record='${recordKey || recordId}' ipn='${ipn}'`
+              );
+            }
+          } else {
+            writesDone += 1;
+          }
+        }
+      }
+    }
     const applicableGlobalDefaults = resolveGlobalDefaultsForPrefix(globalDefaultsRuleSet, listingPrefix);
     if (applicableGlobalDefaults.size > 0) {
       const nextCSpecificMap = cloneCSpecificMap(listingCSpecificMap);
@@ -3755,7 +4009,9 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
       if (globalFieldsUpdatedInRow > 0) {
         if (!args.dryRun) {
           const serializedSpecifics = stringifyCSpecificMap(nextCSpecificMap);
-          const updateFields = {};
+          const updateFields = {
+            [LISTING_C_SPECIFICS_FIELD]: serializedSpecifics
+          };
           if (itemSpecificsChanged) {
             updateFields[LISTING_ITEM_SPECIFICS_FIELD] = stringifyItemSpecificsMap(nextItemSpecificsMap);
           }
@@ -3792,18 +4048,6 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
       }
     }
 
-    if (!ipn) {
-      summary.skippedMissingIpn += 1;
-      const availableFields = Object.keys(listingFields || {})
-        .map(name => normalizeText(name))
-        .filter(Boolean)
-        .slice(0, 12)
-        .join(', ');
-      pushSkipSample(
-        `skip=missing_ipn record='${recordKey || recordId}' fields='${availableFields || 'none'}'`
-      );
-      continue;
-    }
     if (args.restrictToListingsPrefixIpns) {
       const listingPrefix = parsePrefixFromIpn(ipn);
       const prefixScope = listingsScopeByPrefix.get(listingPrefix) || new Set();
@@ -3893,7 +4137,9 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
             itemSpecificsChanged = removeItemSpecificValue(nextItemSpecificsMap, fieldName);
           }
           const serializedSpecifics = stringifyCSpecificMap(nextCSpecificMap);
-          const updateFields = {};
+          const updateFields = {
+            [LISTING_C_SPECIFICS_FIELD]: serializedSpecifics
+          };
           if (itemSpecificsChanged) {
             updateFields[LISTING_ITEM_SPECIFICS_FIELD] = stringifyItemSpecificsMap(nextItemSpecificsMap);
           }
@@ -3960,18 +4206,23 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
         ruleType,
         currentValue: effectiveCurrentValue,
         masterPartsData: buildAiMasterContext(master?.fields || {}),
-        allowedValues: Array.isArray(ruleMeta?.allowedValues) ? ruleMeta.allowedValues : [],
         listingTitle: compactText(
-          firstNonEmptyField(listingFields, [EBAY_LISTING_TITLE_FIELD, 'Product Title', 'Product Title(New)', 'Listing Title']),
+          getFieldValueByName(listingFields, EBAY_LISTING_TITLE_FIELD),
           1000
         ),
         listingConditionsAndOptions: compactText(
           resolveListingConditionsAndOptions(listingFields, listingCSpecificMap),
           2000
         ),
-        listingDescription: '',
-        listingItemSpecifics: '',
-        listingItemSpecificsAllCValuesRelevantToItem: ''
+        listingDescription: compactText(resolveListingDescription(listingFields, listingCSpecificMap), 8000),
+        listingItemSpecifics: compactText(
+          normalizePromptContextValue(getFieldValueByName(listingFields, LISTING_ITEM_SPECIFICS_FIELD)),
+          8000
+        ),
+        listingItemSpecificsAllCValuesRelevantToItem: compactText(
+          normalizePromptContextValue(getFieldValueByName(listingFields, LISTING_C_SPECIFICS_FIELD)),
+          8000
+        )
       });
     }
 
@@ -4016,9 +4267,12 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
       fieldName: candidate.fieldName,
       ruleType: candidate.ruleType,
       masterPartsData: candidate.masterPartsData,
-      allowedValues: candidate.allowedValues,
       listingTitle: candidate.listingTitle,
-      listingConditionsAndOptions: candidate.listingConditionsAndOptions
+      listingDescription: candidate.listingDescription,
+      listingConditionsAndOptions: candidate.listingConditionsAndOptions,
+      listingItemSpecifics: candidate.listingItemSpecifics,
+      listingItemSpecificsAllCValuesRelevantToItem:
+        candidate.listingItemSpecificsAllCValuesRelevantToItem
     }));
     let lastFirstPassBatchHeartbeatAt = Date.now();
     const firstPassBatch = await aiService.evaluateFieldChatBatch(firstPassPayloads, {
@@ -4071,10 +4325,7 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
         webSources: []
       };
       const confidence = Number(aiResult?.confidence || 0);
-      const candidateValue = enforceAllowedValue(
-        normalizeText(aiResult?.value),
-        candidate.allowedValues
-      );
+      const candidateValue = normalizeEvaluatedValue(aiResult?.value);
       const nextValue = confidence >= LOW_CONFIDENCE_THRESHOLD && candidateValue ? candidateValue : '';
 
       if (!nextValue) {
@@ -4105,12 +4356,11 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
       const serializedSpecifics = stringifyCSpecificMap(nextCSpecificMap);
       const nextItemSpecificsMap = cloneItemSpecificsMap(currentItemSpecificsMap);
       const itemSpecificsChanged = upsertItemSpecificValue(nextItemSpecificsMap, candidate.fieldName, nextValue);
-      const updateFields = {};
+      const updateFields = {
+        [LISTING_C_SPECIFICS_FIELD]: serializedSpecifics
+      };
       if (itemSpecificsChanged) {
         updateFields[LISTING_ITEM_SPECIFICS_FIELD] = stringifyItemSpecificsMap(nextItemSpecificsMap);
-      }
-      if (Object.keys(updateFields).length === 0) {
-        continue;
       }
       const writeResult = await patchTableRecords(
         airtableService,
@@ -4171,9 +4421,12 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
       fieldName: candidate.fieldName,
       ruleType: candidate.ruleType,
       masterPartsData: candidate.masterPartsData,
-      allowedValues: candidate.allowedValues,
       listingTitle: candidate.listingTitle,
-      listingConditionsAndOptions: candidate.listingConditionsAndOptions
+      listingDescription: candidate.listingDescription,
+      listingConditionsAndOptions: candidate.listingConditionsAndOptions,
+      listingItemSpecifics: candidate.listingItemSpecifics,
+      listingItemSpecificsAllCValuesRelevantToItem:
+        candidate.listingItemSpecificsAllCValuesRelevantToItem
     }));
     let webResultsByRequestId = new Map();
     try {
@@ -4224,10 +4477,7 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
       }
       const requestId = webPayloads[p].requestId;
       const webResult = webResultsByRequestId.get(requestId) || null;
-      const webValue = enforceAllowedValue(
-        normalizeText(webResult?.value),
-        candidate.allowedValues
-      );
+      const webValue = normalizeEvaluatedValue(webResult?.value);
       const webConfidence = Number(webResult?.confidence || 0);
       const nextValue = webConfidence >= LOW_CONFIDENCE_THRESHOLD && webValue ? webValue : '';
 
@@ -4262,12 +4512,11 @@ async function runPhase4DListing(options = {}, progressCallback = () => {}) {
         const serializedSpecifics = stringifyCSpecificMap(nextCSpecificMap);
         const nextItemSpecificsMap = cloneItemSpecificsMap(currentItemSpecificsMap);
         const itemSpecificsChanged = upsertItemSpecificValue(nextItemSpecificsMap, candidate.fieldName, nextValue);
-        const updateFields = {};
+        const updateFields = {
+          [LISTING_C_SPECIFICS_FIELD]: serializedSpecifics
+        };
         if (itemSpecificsChanged) {
           updateFields[LISTING_ITEM_SPECIFICS_FIELD] = stringifyItemSpecificsMap(nextItemSpecificsMap);
-        }
-        if (Object.keys(updateFields).length === 0) {
-          continue;
         }
         const writeResult = await patchTableRecords(
           airtableService,
@@ -4374,3 +4623,9 @@ module.exports = {
   runPhase4CMF,
   runPhase4DListing
 };
+
+
+
+
+
+

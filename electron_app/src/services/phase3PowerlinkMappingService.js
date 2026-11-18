@@ -6,6 +6,11 @@ function normalizeLinkKey(value) {
   return normalizeText(value).toUpperCase();
 }
 
+function getLinkKeyVariants(value) {
+  const key = String(value || '');
+  return key ? [key] : [];
+}
+
 function toNumber(value) {
   if (value === null || value === undefined) return null;
   const text = String(value).trim();
@@ -70,13 +75,12 @@ function buildPowerlinkMapping(values) {
 
   for (let rowIdx = 1; rowIdx < values.length; rowIdx += 1) {
     const row = values[rowIdx] || [];
-    const rnumber = normalizeText(row[rnumberIdx]);
+    const rnumber = String(row[rnumberIdx] || '');
     const ipn = normalizeText(row[ipnIdx]);
     if (!rnumber || !ipn) {
       continue;
     }
 
-    const key = normalizeLinkKey(rnumber);
     const incoming = {
       rnumber,
       ipn,
@@ -84,6 +88,7 @@ function buildPowerlinkMapping(values) {
       lastModifiedMs: lastModifiedIdx >= 0 ? toDateMs(row[lastModifiedIdx]) : null
     };
 
+    const key = rnumber;
     const existing = map.get(key);
     if (existing) {
       const selected = selectBetterCandidate(existing, incoming);
@@ -99,18 +104,23 @@ function buildPowerlinkMapping(values) {
 
   const rnumToIpn = new Map();
   for (const [key, candidate] of map.entries()) {
-    rnumToIpn.set(key, candidate.ipn);
+    for (const variant of getLinkKeyVariants(key)) {
+      if (!rnumToIpn.has(variant)) {
+        rnumToIpn.set(variant, candidate.ipn);
+      }
+    }
   }
 
   return {
     rnumToIpn,
     rowsScanned: Math.max(0, values.length - 1),
-    mappedCount: rnumToIpn.size,
+    mappedCount: map.size,
     duplicateWarnings: duplicates
   };
 }
 
 module.exports = {
   buildPowerlinkMapping,
-  normalizeLinkKey
+  normalizeLinkKey,
+  getLinkKeyVariants
 };

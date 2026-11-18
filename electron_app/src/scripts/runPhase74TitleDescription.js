@@ -18,7 +18,7 @@ function parseArgs(argv = []) {
       getArg('--master-table') || process.env.AIRTABLE_MASTER_TABLE || 'Master Parts Table'
     ),
     openaiApiKey: normalizeText(getArg('--openai-api-key') || process.env.OPENAI_API_KEY || ''),
-    openaiModel: normalizeText(getArg('--openai-model') || process.env.OPENAI_MODEL || 'gpt-4o-mini'),
+    openaiModel: normalizeText(getArg('--openai-model') || process.env.OPENAI_MODEL || 'gpt-5.1'),
     openaiBaseUrl: normalizeText(getArg('--openai-base-url') || process.env.OPENAI_BASE_URL || ''),
     phase74PromptCacheEnabled:
       normalizeText(getArg('--prompt-cache-enabled') || process.env.PHASE74_PROMPT_CACHE_ENABLED || 'true').toLowerCase() !==
@@ -29,7 +29,7 @@ function parseArgs(argv = []) {
     phase74TestIpns: normalizeText(getArg('--test-ipns') || process.env.PHASE74_TEST_IPNS || ''),
     phase74MaxListings: Number(getArg('--max-listings') || process.env.PHASE74_MAX_LISTINGS || 0) || 0,
     sampleLimit: Number(getArg('--sample-limit') || process.env.PHASE74_SAMPLE_LIMIT || 20) || 20,
-    aiTimeoutMs: Number(getArg('--ai-timeout-ms') || process.env.PHASE74_AI_TIMEOUT_MS || 30000) || 30000,
+    aiTimeoutMs: Number(getArg('--ai-timeout-ms') || process.env.PHASE74_AI_TIMEOUT_MS || 90000) || 90000,
     aiMaxAttempts: Number(getArg('--ai-max-attempts') || process.env.PHASE74_AI_MAX_ATTEMPTS || 3) || 3
   };
 }

@@ -4,6 +4,7 @@ const { Phase5ApprovalService, DEFAULT_LISTINGS_TABLE, normalizeText } = require
 const { Phase5EbayPublishService } = require('./phase5EbayPublishService');
 const { Phase5PublishLogService } = require('./phase5PublishLogService');
 const { validateBatchGovernanceSchema } = require('./phase5BatchGovernanceService');
+const { isTitleApprovedForPublish } = require('./titleReviewPublishGate');
 const {
   parseBoolean,
   parseCsvList,
@@ -18,6 +19,58 @@ function emitProgress(progressCallback, payload = {}) {
   if (typeof progressCallback === 'function') {
     progressCallback(payload);
   }
+}
+
+function compactText(value = '', maxLength = 220) {
+  const text = normalizeText(value).replace(/\s+/g, ' ').trim();
+  if (!text || text.length <= maxLength) return text;
+  return `${text.slice(0, Math.max(0, maxLength - 3)).trim()}...`;
+}
+
+function formatErrorDetail(error) {
+  const detail =
+    error?.response?.data?.error?.message ||
+    error?.response?.data?.error ||
+    error?.message ||
+    String(error);
+  return compactText(detail, 500);
+}
+
+function formatPublishFailureDetail(result = {}) {
+  const responseMessages = Array.isArray(result?.response?.messages)
+    ? result.response.messages.map(value => normalizeText(value)).filter(Boolean)
+    : [];
+  const detail =
+    responseMessages.join(' | ') ||
+    normalizeText(result?.response?.error?.message || '') ||
+    normalizeText(result?.response?.error || '') ||
+    normalizeText(result?.error?.message || '') ||
+    normalizeText(result?.error || '') ||
+    normalizeText(result?.message || '') ||
+    normalizeText(result?.reason || '');
+  return compactText(detail || 'unknown_failure', 500);
+}
+
+function addPhase5Error(summary, message = '', maxErrors = 200) {
+  const text = compactText(message, 800);
+  if (!text) return '';
+  summary.lastError = text;
+  if (!Array.isArray(summary.recentErrors)) summary.recentErrors = [];
+  summary.recentErrors.push(text);
+  summary.recentErrors = summary.recentErrors.slice(-10);
+  if (Array.isArray(summary.errors) && summary.errors.length < maxErrors) {
+    summary.errors.push(text);
+  }
+  return text;
+}
+
+function buildPublishProgressMessage(summary, index, total, latestError = '') {
+  const base =
+    `Phase 5: Publishing ${index}/${total} ` +
+    `(success=${summary.publishedSuccess}, failed=${summary.publishedFailed}, ` +
+    `logged=${summary.loggedToSheets}, removed=${summary.removedFromQueue})`;
+  const reason = compactText(latestError || summary.lastError || '', 260);
+  return reason ? `${base} latest_error=${reason}` : base;
 }
 
 function parseIdentitySet(values = []) {
@@ -100,6 +153,26 @@ function isExceptionResolved(value, resolvedValues = []) {
   return resolved.has(text);
 }
 
+function normalizeEbayItemId(value) {
+  const text = normalizeText(value)
+    .replace(/^[\s'"`]+/, '')
+    .replace(/[\s'"`]+$/, '');
+  if (/^[\d\s.,'-]+$/.test(text)) {
+    return text.replace(/\D+/g, '');
+  }
+  return text;
+}
+
+function normalizeNumericIdentifier(value) {
+  const text = normalizeText(value)
+    .replace(/^[\s'"`]+/, '')
+    .replace(/[\s'"`]+$/, '');
+  if (/^[\d\s.,'-]+$/.test(text)) {
+    return text.replace(/\D+/g, '');
+  }
+  return text;
+}
+
 async function loadQueueRecordsWithProgress(airtableService, tableNameOrId, progressCallback, summaryRef) {
   const records = [];
   let offset = null;
@@ -137,6 +210,59 @@ async function patchListingRecordFields(airtableService, tableId, recordId, fiel
   });
 }
 
+async function cleanupPublishedBatches({
+  airtableService,
+  listingsTableId,
+  batchTableId,
+  batchLinkField,
+  batchIds = []
+}) {
+  const uniqueBatchIds = Array.from(
+    new Set((Array.isArray(batchIds) ? batchIds : []).map(id => normalizeText(id)).filter(Boolean))
+  );
+  const result = {
+    checked: uniqueBatchIds.length,
+    deleted: 0,
+    retained: 0,
+    errors: []
+  };
+
+  if (!airtableService || !listingsTableId || !batchTableId || !batchLinkField || uniqueBatchIds.length === 0) {
+    return result;
+  }
+
+  const remainingByBatch = new Set();
+  const remainingRows = await airtableService.fetchAllRecords(listingsTableId, [batchLinkField]);
+  for (const row of remainingRows) {
+    const links = extractLinkedRecordIds(row?.fields?.[batchLinkField]);
+    for (const batchId of links) {
+      if (uniqueBatchIds.includes(batchId)) {
+        remainingByBatch.add(batchId);
+      }
+    }
+  }
+
+  for (const batchId of uniqueBatchIds) {
+    if (remainingByBatch.has(batchId)) {
+      result.retained += 1;
+      continue;
+    }
+    try {
+      await airtableService.deleteRecord(batchTableId, batchId);
+      result.deleted += 1;
+    } catch (error) {
+      const detail =
+        error?.response?.data?.error?.message ||
+        error?.response?.data?.error ||
+        error?.message ||
+        String(error);
+      result.errors.push(`batch_delete_failed batch='${batchId}': ${detail}`);
+    }
+  }
+
+  return result;
+}
+
 async function loadBatchApprovalContext(airtableService, schemaService, schema, options = {}) {
   const enforceBatchApproval = parseBoolean(
     options.phase5EnforceBatchApproval ?? process.env.PHASE5_ENFORCE_BATCH_APPROVAL ?? 'true',
@@ -156,6 +282,7 @@ async function loadBatchApprovalContext(airtableService, schemaService, schema, 
       approvedBatchIds: new Set(),
       totalBatches: 0,
       approvedBatches: 0,
+      batchTableId: '',
       batchTableName,
       batchStatusFieldName,
       batchApprovedValue
@@ -191,6 +318,7 @@ async function loadBatchApprovalContext(airtableService, schemaService, schema, 
 
   return {
     enforceBatchApproval,
+    batchTableId: batchTable.id,
     batchLinkField,
     approvedBatchIds,
     totalBatches: rows.length,
@@ -203,11 +331,23 @@ async function loadBatchApprovalContext(airtableService, schemaService, schema, 
 
 function buildLogRow(record = {}, schema = {}, publishState = {}) {
   const fields = record?.fields || {};
-  const ipn = firstNonEmptyField(fields, [schema.ipnField, 'IPN', 'Inventory Number', 'IP']);
+  const ipnFieldCandidates = [
+    schema.ipnField,
+    'IPN (Interchange Part Number)',
+    'Interchange Part Number',
+    'IPN',
+    'Inventory Number',
+    'IP',
+    'c: partshunter203 ebay MOTORS interchange part number',
+    'C: partshunter203 ebay MOTORS interchange part number'
+  ];
+  const ipn = firstNonEmptyField(fields, ipnFieldCandidates);
   const batchLinks = extractLinkedRecordIds(fields[schema.batchLinkField || '']);
   const batchId = batchLinks[0] || normalizeText(fields[schema.groupField || '']);
-  const itemId = firstNonEmptyField(fields, [schema.itemIdField, 'Item ID', 'ItemID', 'eBay Item ID', 'Ebay Item ID']);
-  const categoryId = firstNonEmptyField(fields, [schema.categoryIdField, 'eBay Category ID']);
+  const itemId = normalizeEbayItemId(
+    firstNonEmptyField(fields, [schema.itemIdField, 'Item ID', 'ItemID', 'eBay Item ID', 'Ebay Item ID'])
+  );
+  const categoryId = normalizeNumericIdentifier(firstNonEmptyField(fields, [schema.categoryIdField, 'eBay Category ID']));
   const categoryName = firstNonEmptyField(fields, ['Category Name', 'Category']);
   const storeCategory = firstNonEmptyField(fields, ['eBay Store Category', 'Store Category', 'c: partshunter203 ebay MOTORS Store Category']);
   const aiTitle = firstNonEmptyField(fields, [
@@ -227,7 +367,7 @@ function buildLogRow(record = {}, schema = {}, publishState = {}) {
     publishedAtIso,
     batchId,
     ipn,
-    getIpnPrefix(fields, [schema.ipnField, 'IPN', 'Inventory Number', 'IP']),
+    getIpnPrefix(fields, ipnFieldCandidates),
     itemId,
     categoryId,
     categoryName,
@@ -242,6 +382,7 @@ function buildLogRow(record = {}, schema = {}, publishState = {}) {
 }
 
 function passesRequiredFieldGate(fields = {}, schema = {}, options = {}) {
+  if (!isTitleApprovedForPublish(fields)) return { ok: false, reason: 'title_needs_review' };
   const categoryIdField = normalizeText(options.phase5RequiredCategoryIdFieldName || schema.categoryIdField || '');
   const titleField = normalizeText(options.phase5RequiredTitleFieldName || schema.titleField || '');
   const descriptionField = normalizeText(options.phase5RequiredDescriptionFieldName || schema.descriptionField || '');
@@ -253,6 +394,8 @@ function passesRequiredFieldGate(fields = {}, schema = {}, options = {}) {
     options.phase5ClickupResolvedValues || process.env.PHASE5_CLICKUP_RESOLVED_VALUES || 'resolved,done,closed,complete'
   );
 
+  const sku = firstNonEmptyField(fields, ['SKU', 'Sku', 'sku']);
+  if (!sku) return { ok: false, reason: 'missing_sku' };
   if (categoryIdField && !normalizeTextOrComparable(fields[categoryIdField])) return { ok: false, reason: 'missing_category_id' };
   if (titleField && !normalizeTextOrComparable(fields[titleField])) return { ok: false, reason: 'missing_title' };
   if (descriptionField && !normalizeTextOrComparable(fields[descriptionField])) return { ok: false, reason: 'missing_description' };
@@ -267,6 +410,21 @@ function passesRequiredFieldGate(fields = {}, schema = {}, options = {}) {
     return { ok: false, reason: 'unresolved_clickup_exception' };
   }
   return { ok: true, reason: '' };
+}
+
+function isManualEligibilityAllowed(value) {
+  const text = normalizeTextOrComparable(value).toLowerCase();
+  if (!text) return false;
+  return new Set([
+    'eligible',
+    'publish eligible',
+    'auto push eligible',
+    'ready',
+    'ready to publish',
+    'yes',
+    'true',
+    '1'
+  ]).has(text);
 }
 
 async function runPhase5PublishApproved(options = {}, progressCallback = () => {}) {
@@ -321,11 +479,16 @@ async function runPhase5PublishApproved(options = {}, progressCallback = () => {
     loggedToSheets: 0,
     loggingPending: 0,
     logRetryOnlyCount: 0,
+    batchesCheckedForCleanup: 0,
+    batchesDeleted: 0,
+    batchesRetainedWithRemainingItems: 0,
     batchTable: '',
     batchStatusField: '',
     batchApprovedValue: '',
     approvedBatchCount: 0,
     totalBatchCount: 0,
+    lastError: '',
+    recentErrors: [],
     errors: [],
     sampleSkips: [],
     samplePublished: [],
@@ -391,6 +554,16 @@ async function runPhase5PublishApproved(options = {}, progressCallback = () => {
     throw new Error(
       'Phase 5 publish log is required. Enable phase5SheetsLogEnabled and set phase5SheetsLogSpreadsheetId before publishing.'
     );
+  }
+
+  if (!dryRun) {
+    emitProgress(progressCallback, {
+      stage: 'phase5_auth',
+      percent: 2,
+      counts: summary,
+      message: `Phase 5: Validating eBay ${summary.ebayEnvironment} credentials before publish...`
+    });
+    await publishService.testCredentials();
   }
 
   const schema = await approvalService.resolveTableSchema(schemaService, { requireApprovalField, requireEligibilityField });
@@ -474,10 +647,23 @@ async function runPhase5PublishApproved(options = {}, progressCallback = () => {
       continue;
     }
 
+    if (phase5Mode === 'A' && schema.eligibilityField && !isManualEligibilityAllowed(fields[schema.eligibilityField])) {
+      summary.skippedMissingRequired += 1;
+      if (summary.sampleSkips.length < 20) {
+        summary.sampleSkips.push(
+          `skip=not_eligible record='${recordId}' field='${schema.eligibilityField}' value='${normalizeTextOrComparable(
+            fields[schema.eligibilityField]
+          )}'`
+        );
+      }
+      continue;
+    }
+
     const gate = passesRequiredFieldGate(fields, schema, options);
     if (!gate.ok) {
       if (gate.reason === 'blocked') summary.skippedBlocked += 1;
       else if (gate.reason === 'unresolved_clickup_exception') summary.skippedUnresolvedException += 1;
+      else if (gate.reason === 'missing_sku') summary.skippedMissingSku += 1;
       else summary.skippedMissingRequired += 1;
       if (summary.sampleSkips.length < 20) summary.sampleSkips.push(`skip=${gate.reason} record='${recordId}'`);
       continue;
@@ -496,6 +682,7 @@ async function runPhase5PublishApproved(options = {}, progressCallback = () => {
 
   const publishedIdentitySet = parseIdentitySet(options.phase5PublishedIdentities || []);
   const publishRunId = normalizeText(options.phase5PublishRunId || new Date().toISOString().replace(/[^\d]/g, '').slice(0, 14));
+  const touchedBatchIdsForCleanup = new Set();
 
   emitProgress(progressCallback, {
     stage: 'phase5_publish',
@@ -514,6 +701,7 @@ async function runPhase5PublishApproved(options = {}, progressCallback = () => {
     const recordFields = record?.fields || {};
     const itemId = normalizeText(schema?.itemIdField ? recordFields[schema.itemIdField] : '');
     const sku = firstNonEmptyField(recordFields, ['SKU', 'Sku', 'sku']);
+    const linkedBatchIds = extractLinkedRecordIds(recordFields[batchContext.batchLinkField]);
 
     if (identity && publishedIdentitySet.has(identity)) {
       summary.skippedAlreadyPublished += 1;
@@ -521,22 +709,21 @@ async function runPhase5PublishApproved(options = {}, progressCallback = () => {
         try {
           await airtableService.deleteRecord(schema.tableId, recordId);
           summary.removedFromQueue += 1;
+          for (const batchId of linkedBatchIds) {
+            touchedBatchIdsForCleanup.add(batchId);
+          }
         } catch (error) {
-          const detail =
-            error?.response?.data?.error?.message ||
-            error?.response?.data?.error ||
-            error?.message ||
-            String(error);
-          summary.errors.push(`delete_reintroduced_failed record='${recordId}' identity='${identity}': ${detail}`);
+          addPhase5Error(
+            summary,
+            `delete_reintroduced_failed record='${recordId}' identity='${identity}': ${formatErrorDetail(error)}`
+          );
         }
       }
       emitProgress(progressCallback, {
         stage: 'phase5_publish',
         percent: Math.min(95, 25 + Math.floor(((i + 1) / Math.max(1, governanceEligible.length)) * 70)),
         counts: summary,
-        message:
-          `Phase 5: Publishing ${i + 1}/${governanceEligible.length} ` +
-          `(success=${summary.publishedSuccess}, failed=${summary.publishedFailed}, logged=${summary.loggedToSheets}, removed=${summary.removedFromQueue})`
+        message: buildPublishProgressMessage(summary, i + 1, governanceEligible.length)
       });
       continue;
     }
@@ -551,9 +738,7 @@ async function runPhase5PublishApproved(options = {}, progressCallback = () => {
         stage: 'phase5_publish',
         percent: Math.min(95, 25 + Math.floor(((i + 1) / Math.max(1, governanceEligible.length)) * 70)),
         counts: summary,
-        message:
-          `Phase 5: Publishing ${i + 1}/${governanceEligible.length} ` +
-          `(success=${summary.publishedSuccess}, failed=${summary.publishedFailed}, logged=${summary.loggedToSheets}, removed=${summary.removedFromQueue})`
+        message: buildPublishProgressMessage(summary, i + 1, governanceEligible.length)
       });
       continue;
     }
@@ -600,7 +785,10 @@ async function runPhase5PublishApproved(options = {}, progressCallback = () => {
           }
         } else {
           summary.publishedFailed += 1;
-          summary.errors.push(`publish_failed record='${recordId}' unknown_failure`);
+          addPhase5Error(
+            summary,
+            `publish_failed record='${recordId}' sku='${sku}': ${formatPublishFailureDetail(publishResult)}`
+          );
         }
       }
 
@@ -628,15 +816,13 @@ async function runPhase5PublishApproved(options = {}, progressCallback = () => {
 
           await airtableService.deleteRecord(schema.tableId, recordId);
           summary.removedFromQueue += 1;
+          for (const batchId of linkedBatchIds) {
+            touchedBatchIdsForCleanup.add(batchId);
+          }
 
         } catch (appendError) {
           summary.loggingPending += 1;
-          const appendDetail =
-            appendError?.response?.data?.error?.message ||
-            appendError?.response?.data?.error ||
-            appendError?.message ||
-            String(appendError);
-          summary.errors.push(`publish_log_failed record='${recordId}': ${appendDetail}`);
+          addPhase5Error(summary, `publish_log_failed record='${recordId}': ${formatErrorDetail(appendError)}`);
 
           if (schema.publishStatusField) {
             await patchListingRecordFields(airtableService, schema.tableId, recordId, {
@@ -656,26 +842,44 @@ async function runPhase5PublishApproved(options = {}, progressCallback = () => {
       }
     } catch (error) {
       summary.publishedFailed += 1;
-      const detail =
-        error?.response?.data?.error?.message ||
-        error?.response?.data?.error ||
-        error?.message ||
-        String(error);
-      summary.errors.push(`publish_failed record='${recordId}': ${detail}`);
+      addPhase5Error(summary, `publish_failed record='${recordId}': ${formatErrorDetail(error)}`);
     }
 
     emitProgress(progressCallback, {
       stage: 'phase5_publish',
       percent: Math.min(95, 25 + Math.floor(((i + 1) / Math.max(1, governanceEligible.length)) * 70)),
       counts: summary,
-      message:
-        `Phase 5: Publishing ${i + 1}/${governanceEligible.length} ` +
-        `(success=${summary.publishedSuccess}, failed=${summary.publishedFailed}, logged=${summary.loggedToSheets}, removed=${summary.removedFromQueue})`
+      message: buildPublishProgressMessage(summary, i + 1, governanceEligible.length)
     });
   }
 
   if (summary.errors.length > 200) {
     summary.errors = summary.errors.slice(0, 200);
+  }
+
+  if (!dryRun && touchedBatchIdsForCleanup.size > 0) {
+    emitProgress(progressCallback, {
+      stage: 'phase5_batch_cleanup',
+      percent: 96,
+      counts: summary,
+      message: `Phase 5: Checking ${touchedBatchIdsForCleanup.size} affected batch(es) for cleanup...`
+    });
+
+    const cleanup = await cleanupPublishedBatches({
+      airtableService,
+      listingsTableId: schema.tableId,
+      batchTableId: batchContext.batchTableId,
+      batchLinkField: batchContext.batchLinkField,
+      batchIds: Array.from(touchedBatchIdsForCleanup)
+    });
+    summary.batchesCheckedForCleanup = cleanup.checked;
+    summary.batchesDeleted = cleanup.deleted;
+    summary.batchesRetainedWithRemainingItems = cleanup.retained;
+    if (cleanup.errors.length > 0) {
+      for (const cleanupError of cleanup.errors) {
+        addPhase5Error(summary, cleanupError);
+      }
+    }
   }
 
   const result = {

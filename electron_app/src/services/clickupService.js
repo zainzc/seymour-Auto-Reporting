@@ -54,6 +54,14 @@ class ClickUpService {
     );
   }
 
+  getEncodedListId() {
+    return encodeURIComponent(String(this.listId || '').trim());
+  }
+
+  getEncodedTaskId(taskId) {
+    return encodeURIComponent(String(taskId || '').trim());
+  }
+
   async createTask(task) {
     if (!this.listId) {
       throw new Error('ClickUp list ID is missing.');
@@ -90,7 +98,7 @@ class ClickUpService {
     const preferredStatus = String(task.preferredStatus || '').trim() || 'Open / To-Do - Select Category';
 
     try {
-      return await this.request('POST', `/list/${this.listId}/task`, {
+      return await this.request('POST', `/list/${this.getEncodedListId()}/task`, {
         data: {
           ...body,
           status: preferredStatus
@@ -101,7 +109,7 @@ class ClickUpService {
       const statusCode = error?.response?.status;
       if (statusCode === 400) {
         try {
-          return await this.request('POST', `/list/${this.listId}/task`, { data: body });
+          return await this.request('POST', `/list/${this.getEncodedListId()}/task`, { data: body });
         } catch (fallbackError) {
           const clickupErrorText =
             fallbackError?.response?.data?.err ||
@@ -128,7 +136,7 @@ class ClickUpService {
     if (updates.status) payload.status = String(updates.status);
     if (Array.isArray(updates.custom_fields)) payload.custom_fields = updates.custom_fields;
     if (Object.keys(payload).length === 0) return null;
-    return this.request('PUT', `/task/${id}`, { data: payload });
+    return this.request('PUT', `/task/${this.getEncodedTaskId(id)}`, { data: payload });
   }
 
   static buildCategoryTaskPayload(task = {}) {
@@ -264,7 +272,14 @@ class ClickUpService {
     if (!this.listId) {
       throw new Error('ClickUp list ID is missing.');
     }
-    return this.request('GET', `/list/${this.listId}`);
+    return this.request('GET', `/list/${this.getEncodedListId()}`);
+  }
+
+  async getListCustomFields() {
+    if (!this.listId) {
+      throw new Error('ClickUp list ID is missing.');
+    }
+    return this.request('GET', `/list/${this.getEncodedListId()}/field`);
   }
 
   async validateAccess() {
@@ -279,13 +294,28 @@ class ClickUpService {
     if (!taskId) {
       throw new Error('ClickUp task ID is required.');
     }
-    return this.request('GET', `/task/${taskId}`);
+    return this.request('GET', `/task/${this.getEncodedTaskId(taskId)}`);
   }
 
   async updateTaskStatus(taskId, status) {
     if (!taskId) throw new Error('ClickUp task ID is required.');
     if (!status) throw new Error('ClickUp status is required.');
-    return this.request('PUT', `/task/${taskId}`, { data: { status } });
+    return this.request('PUT', `/task/${this.getEncodedTaskId(taskId)}`, { data: { status } });
+  }
+
+  async updateTaskAssignees(taskId, { add = [], rem = [] } = {}) {
+    if (!taskId) throw new Error('ClickUp task ID is required.');
+    const additions = Array.from(new Set(add.map(id => Number(id)).filter(id => Number.isFinite(id))));
+    const removals = Array.from(new Set(rem.map(id => Number(id)).filter(id => Number.isFinite(id))));
+    if (additions.length === 0 && removals.length === 0) return null;
+    return this.request('PUT', `/task/${this.getEncodedTaskId(taskId)}`, {
+      data: {
+        assignees: {
+          add: additions,
+          rem: removals
+        }
+      }
+    });
   }
 
   async addTaskComment(taskId, commentText, notifyAll = false) {
@@ -293,7 +323,7 @@ class ClickUpService {
     const text = String(commentText || '').trim();
     if (!text) throw new Error('ClickUp comment text is required.');
 
-    return this.request('POST', `/task/${taskId}/comment`, {
+    return this.request('POST', `/task/${this.getEncodedTaskId(taskId)}/comment`, {
       data: {
         comment_text: text,
         notify_all: Boolean(notifyAll)
@@ -336,7 +366,7 @@ class ClickUpService {
       params.limit = Math.floor(options.limit);
     }
 
-    const data = await this.request('GET', `/list/${this.listId}/task`, { params });
+    const data = await this.request('GET', `/list/${this.getEncodedListId()}/task`, { params });
     return {
       tasks: Array.isArray(data?.tasks) ? data.tasks : [],
       lastPage: Boolean(data?.last_page)
@@ -465,6 +495,70 @@ class ClickUpService {
       unique.set(item.id, item);
     }
     return Array.from(unique.values()).sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  static normalizeMember(member = {}, team = {}) {
+    const user = member?.user || member || {};
+    const id = String(user.id || member.id || '').trim();
+    const username = String(user.username || member.username || '').trim();
+    const email = String(user.email || member.email || '').trim();
+    const name = String(
+      user.name ||
+      member.name ||
+      user.display_name ||
+      member.display_name ||
+      username ||
+      email ||
+      id
+    ).trim();
+
+    if (!id || !name) return null;
+
+    return {
+      id,
+      name,
+      username: username || name,
+      email,
+      teamId: String(team?.id || '').trim(),
+      teamName: String(team?.name || '').trim()
+    };
+  }
+
+  async fetchWorkspaceMembers(teamId = '') {
+    const teamsRes = await this.request('GET', '/team');
+    const teams = Array.isArray(teamsRes?.teams) ? teamsRes.teams : [];
+    const selectedTeamId = String(teamId || '').trim();
+    const targetTeams = selectedTeamId
+      ? teams.filter(team => String(team?.id || '') === selectedTeamId)
+      : teams;
+    const members = [];
+
+    for (const team of targetTeams) {
+      const teamMembers = Array.isArray(team?.members) ? team.members : [];
+      if (teamMembers.length > 0) {
+        members.push(...teamMembers.map(member => ClickUpService.normalizeMember(member, team)).filter(Boolean));
+        continue;
+      }
+
+      try {
+        const membersRes = await this.request('GET', `/team/${encodeURIComponent(String(team.id))}/member`);
+        const fallbackMembers = Array.isArray(membersRes?.members) ? membersRes.members : [];
+        members.push(...fallbackMembers.map(member => ClickUpService.normalizeMember(member, team)).filter(Boolean));
+      } catch (error) {
+        const message =
+          error?.response?.data?.err ||
+          error?.response?.data?.error ||
+          error?.message ||
+          'Failed to fetch ClickUp workspace members.';
+        console.warn(`ClickUp member lookup failed for team ${team?.id || 'unknown'}: ${message}`);
+      }
+    }
+
+    const unique = new Map();
+    for (const member of members) {
+      unique.set(member.id, member);
+    }
+    return Array.from(unique.values()).sort((a, b) => a.name.localeCompare(b.name));
   }
 }
 

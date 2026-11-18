@@ -8,27 +8,90 @@ const {
   resetRunStats,
   getRunStats
 } = require('./googleDriveImageService');
+const {
+  getReportingConfig,
+  saveReportingConfig
+} = require('../config/configStore');
+const {
+  formatDateInTimeZone,
+  getTimeZoneParts,
+  timeZoneDateToUtc
+} = require('../utils/timezone');
+
+const WORK_ORDERS_EST_TIME_ZONE = 'America/New_York';
+const terminalConsole = global.console;
+const workOrdersVerboseTerminalLogs =
+  String(process.env.WORK_ORDERS_VERBOSE_LOGS || process.env.WORK_ORDERS_TERMINAL_LOGS || '')
+    .trim()
+    .toLowerCase() === 'true';
+const console = {
+  log: (...args) => {
+    if (workOrdersVerboseTerminalLogs) terminalConsole.log(...args);
+  },
+  warn: (...args) => {
+    if (workOrdersVerboseTerminalLogs) terminalConsole.warn(...args);
+  },
+  error: (...args) => terminalConsole.error(...args)
+};
 
 const DEFAULT_WORK_ORDERS_SHEET_NAME = process.env.WORK_ORDERS_SHEET_NAME || 'Work Orders';
-const EST_FIXED_OFFSET_MINUTES = -5 * 60;
 const CLICKUP_COMPLETE_STATUS = 'COMPLETE';
 const CLICKUP_OPEN_STATUS = 'OPEN';
-const PRIORITY_SHIP_VIA = new Set(['DELIVERY', 'PICK-UP', 'CHECK PART', 'RCD', 'CDC', 'FREIGHT']);
+const CLICKUP_CANCELED_STATUS = 'CANCELED';
+const CLICKUP_ISSUE_STATUS = 'ISSUE';
+const CLICKUP_DELIVERY_COMPLETE_STATUS = 'COMPLETE';
+const CLICKUP_COMPLETED_STATUS_TOKENS = ['COMPLETE', 'COMPLETED', 'CLOSED', 'DONE', 'RESOLVED'];
+const PRIORITY_SHIP_VIA = new Set(['DELIVERY', 'PICK-UP', 'CHECK PART', 'RCD', 'CDC', 'FREIGHT', 'FLATRATEFREIGHT', 'PRP']);
+const PRIORITY_DUE_DATE_SHIP_VIA = new Set([...PRIORITY_SHIP_VIA, '']);
+const DELIVERY_AUTOMATION_LIST_ID = process.env.WORK_ORDERS_DELIVERY_AUTOMATION_LIST_ID || '901114138163';
+const DELIVERY_AUTOMATION_SHIP_VIA = new Set(['DELIVER', 'HUB', 'CDC', 'RCD', 'RTV', 'PUDO', 'PRP']);
+const DELIVERY_AUTOMATION_MANAGED_STATUSES = new Set([
+  'TO DO',
+  'MONDAY',
+  'TUESDAY',
+  'WEDNESDAY',
+  'THURSDAY',
+  'FRIDAY'
+]);
+const DELIVERY_AUTOMATION_CUSTOM_FIELD_NAMES = [
+  'RNumber',
+  'Billing Name',
+  'Shipping Name',
+  'Shipping Address',
+  'Shipping City',
+  'Shipping State',
+  'Ship Via',
+  'Delivery Date',
+  'Line Item Description'
+];
+const OPEN_POWERLINK_STATUS_TOKENS = new Set(['O', 'OPEN']);
+const ISSUE_GROUP_A_CUSTOMER_NUMBERS = new Set(['41192531', '2042132421', '2', '35610191', '127141941']);
+const ISSUE_GROUP_A_ASSIGNEE_IDS = [87315876, 48250194, 12723152, 75503244];
+const ISSUE_GROUP_B_ASSIGNEE_IDS = [81484764, 81566276, 75438333, 42404835, 48250194];
 const WORK_ORDERS_TASK_NAME_PREFIX = '[WorkOrderSync]';
+const WORK_ORDERS_COMPLETED_QUOTE_NUMBERS_CONFIG_KEY = 'workOrdersCompletedQuoteNumbers';
 const WORK_ORDERS_TASK_FIELD_NAMES = {
   customer: 'Customer',
+  createdBy: 'Created By',
   shipVia: 'Ship Via',
   alert: 'Alert',
   location: 'Location',
   detail: 'Interchange Number / Detail',
+  deliveryDate: 'Delivery Date',
+  woQuoteNumber: 'WO/QuoteNumber',
+  totalPrice: 'Total Price',
+  poNumber: 'PO Number',
+  ebayOrderNumber: 'Ebay Order Number',
   stock: 'Stock #',
   rNumber: 'R Number',
   notes: 'Notes',
   assignee: 'Assignee'
 };
 const LOCATION_ASSIGNEE_MAP = {
+  SS: '1st Floor',
   '1': '1st Floor',
   '2': '2nd/3rd Floor',
+  '3': '2nd/3rd Floor',
   C: 'C Building',
   T1: 'T1',
   T2: 'T2'
@@ -39,17 +102,23 @@ const WORK_ORDERS_HEADERS = [
   'Date/Time Last Synced',
   'Created',
   'W/O or Quote Number',
+  'Line Item ID',
   'Status',
   'Created By',
   'Ship Via',
   'Amount (Total)',
   'Customer PO',
+  'Customer Number',
+  'Delivery Date',
   'Billing Customer Name',
   'Shipping Customer Name',
   'Shipping Customer Address',
+  'Shipping City',
+  'Shipping State',
   'Shipping Customer Phone Number',
   'eBay Order Number',
   'Detail (IPN)',
+  'Line Item Description',
   'R#',
   'Stock #',
   'S/C',
@@ -68,6 +137,12 @@ function normalizeUpper(value) {
   return normalizeCell(value).toUpperCase();
 }
 
+function normalizeClickUpApiListId(value = '') {
+  const raw = normalizeCell(value);
+  const clickUpViewListMatch = raw.match(/^6-(\d+)-\d+$/);
+  return clickUpViewListMatch ? clickUpViewListMatch[1] : raw;
+}
+
 function isQuoteRow(row = {}) {
   return normalizeUpper(row['Record Type']) === 'QUOTE';
 }
@@ -76,17 +151,212 @@ function isCheckPartQuote(row = {}) {
   return isQuoteRow(row) && normalizeUpper(row['Ship Via']) === 'CHECK PART';
 }
 
+function isOpenPowerlinkStatus(value = '') {
+  return OPEN_POWERLINK_STATUS_TOKENS.has(normalizeUpper(value));
+}
+
+function isCanceledCustomerPo(row = {}) {
+  return /canc/i.test(normalizeCell(row['Customer PO']));
+}
+
+function isCanceledStatus(status = '') {
+  return normalizeUpper(status) === CLICKUP_CANCELED_STATUS;
+}
+
+function isExcludedNonProductLine(row = {}) {
+  const text = [
+    row['Line Item Description'],
+    row['Detail (IPN)']
+  ]
+    .map(value => normalizeUpper(value))
+    .filter(Boolean)
+    .join(' ');
+  return /\bCORE\s+CHARGE\b/.test(text) ||
+    /\bDELIVERY\s+FEE\b/.test(text) ||
+    /\bEXTENDED\s+WARRANTY\b/.test(text) ||
+    /\bWARRANTY\b/.test(text);
+}
+
+function getGenuineProductIpn(row = {}) {
+  const ipn = normalizeCell(row['Detail (IPN)']).split('|')[0].trim();
+  return ipn && ipn !== '-' ? ipn : '';
+}
+
+function isGenuineProductLine(row = {}) {
+  return Boolean(getGenuineProductIpn(row)) && !isExcludedNonProductLine(row);
+}
+
+function isIssueStatus(status = '') {
+  return normalizeUpper(status) === CLICKUP_ISSUE_STATUS;
+}
+
+function normalizeCustomerNumber(value = '') {
+  return normalizeCell(value).replace(/\s+/g, '');
+}
+
+function getIssueAssigneeIds(row = {}) {
+  const customerNumber = normalizeCustomerNumber(row['Customer Number']);
+  return ISSUE_GROUP_A_CUSTOMER_NUMBERS.has(customerNumber)
+    ? ISSUE_GROUP_A_ASSIGNEE_IDS
+    : ISSUE_GROUP_B_ASSIGNEE_IDS;
+}
+
+function getClickUpAssigneeIds(task = {}) {
+  const assignees = Array.isArray(task?.assignees) ? task.assignees : [];
+  return assignees
+    .map(assignee => Number(assignee?.id || assignee?.user?.id || assignee))
+    .filter(id => Number.isFinite(id));
+}
+
+function buildAssigneePatch(existingTask = {}, desiredAssigneeIds = []) {
+  const desired = Array.from(new Set(desiredAssigneeIds.map(id => Number(id)).filter(id => Number.isFinite(id))));
+  const existing = Array.from(new Set(getClickUpAssigneeIds(existingTask)));
+  const desiredSet = new Set(desired);
+  const existingSet = new Set(existing);
+  const add = desired.filter(id => !existingSet.has(id));
+  const rem = existing.filter(id => !desiredSet.has(id));
+  if (add.length === 0 && rem.length === 0) return null;
+  return { add, rem };
+}
+
+function isEligibleWorkOrdersSourceRow(row = {}) {
+  const recordType = normalizeUpper(row['Record Type']);
+  if (recordType !== 'WORK ORDER' && recordType !== 'QUOTE') return false;
+  if (isCanceledCustomerPo(row)) return true;
+  if (!isOpenPowerlinkStatus(row.Status)) return false;
+
+  const lineItemStatus = normalizeCell(row['Line Item Status']);
+  if (lineItemStatus && !isOpenPowerlinkStatus(lineItemStatus)) return false;
+
+  if (recordType === 'QUOTE' && normalizeUpper(row['Ship Via']) !== 'CHECK PART') return false;
+  return true;
+}
+
 function buildTaskKey(row = {}) {
+  const lineItemId = normalizeCell(row['Line Item ID']);
+  if (lineItemId) {
+    return `Line Item-${lineItemId}`;
+  }
   return buildRecordKey(row);
 }
 
+function buildSheetRowKey(row = {}) {
+  const lineItemId = normalizeCell(row['Line Item ID']);
+  if (lineItemId) {
+    return `Line Item-${lineItemId}`;
+  }
+  return buildRecordKey(row);
+}
+
+function buildWorkOrderTaskTitleParts(row = {}) {
+  const customerName = normalizeCell(row['Billing Customer Name']);
+  const interchangeNumber = normalizeCell(row['Detail (IPN)']).split('|')[0].trim();
+
+  return [customerName, interchangeNumber];
+}
+
 function buildTaskName(row = {}) {
-  const recordType = normalizeUpper(row['Record Type']);
-  const number = normalizeCell(row['W/O or Quote Number']);
-  const detail = normalizeCell(row['Detail (IPN)']).split('|')[0].trim();
-  const prefix = recordType === 'WORK ORDER' ? 'WO' : recordType === 'QUOTE' ? 'Quote' : normalizeCell(row['Record Type']);
-  const title = `${prefix} ${number}${detail ? ` - ${detail}` : ''}`.trim();
-  return title.slice(0, 240);
+  const parts = buildWorkOrderTaskTitleParts(row);
+  return parts.join(' - ').slice(0, 240);
+}
+
+function buildDeliveryTaskName(row = {}) {
+  const billingName = normalizeCell(row['Billing Customer Name']);
+  const shippingName = normalizeCell(row['Shipping Customer Name']);
+  if (normalizeUpper(billingName) === normalizeUpper(shippingName)) {
+    return shippingName.slice(0, 240);
+  }
+  return [billingName, shippingName].filter(Boolean).join(' - ').slice(0, 240);
+}
+
+function isDeliveryAutomationEligibleRow(row = {}) {
+  if (normalizeUpper(row['Record Type']) !== 'WORK ORDER') return false;
+  if (isExcludedNonProductLine(row)) return false;
+  if (isCanceledCustomerPo(row)) return false;
+  if (!isOpenPowerlinkStatus(row.Status)) return false;
+
+  const lineItemStatus = normalizeCell(row['Line Item Status']);
+  if (lineItemStatus && !isOpenPowerlinkStatus(lineItemStatus)) return false;
+
+  return DELIVERY_AUTOMATION_SHIP_VIA.has(normalizeUpper(row['Ship Via']));
+}
+
+function getDeliveryAutomationStatus(row = {}) {
+  const deliveryDate = parseOptionalDate(row['Delivery Date']);
+  if (!deliveryDate) return 'To Do';
+
+  const weekday = normalizeCell(getZonedParts(deliveryDate).weekday).toLowerCase();
+  const map = {
+    mon: 'Monday',
+    tue: 'Tuesday',
+    wed: 'Wednesday',
+    thu: 'Thursday',
+    fri: 'Friday'
+  };
+  return map[weekday] || 'To Do';
+}
+
+function getClickUpTaskUrl(task = {}) {
+  return normalizeCell(task?.url)
+    || (normalizeCell(task?.id) ? `https://app.clickup.com/t/${normalizeCell(task.id)}` : '');
+}
+
+function getClickUpErrorMessage(error) {
+  const data = error?.response?.data;
+  if (typeof data === 'string' && data.trim()) return data.trim();
+  if (data && typeof data === 'object') {
+    const parts = [
+      data.err,
+      data.error,
+      data.message,
+      data.ECODE ? `ECODE=${data.ECODE}` : '',
+      data.code ? `code=${data.code}` : ''
+    ]
+      .map(value => normalizeCell(value))
+      .filter(Boolean);
+    if (parts.length > 0) return parts.join(' | ');
+    try {
+      return JSON.stringify(data);
+    } catch (_) {
+      // Fall through to generic message.
+    }
+  }
+  return error?.message || String(error);
+}
+
+function buildDeliveryTaskDescription(row = {}) {
+  const ipn = normalizeCell(row['Detail (IPN)']).split('|')[0].trim();
+  const lines = [
+    `Record Key: ${buildTaskKey(row)}`,
+    `W/O or Quote Number: ${normalizeCell(row['W/O or Quote Number'])}`,
+    `Line Item ID: ${normalizeCell(row['Line Item ID'])}`,
+    `IPN: ${ipn}`,
+    `Billing Name: ${normalizeCell(row['Billing Customer Name'])}`,
+    `Shipping Name: ${normalizeCell(row['Shipping Customer Name'])}`,
+    `Shipping Address: ${normalizeCell(row['Shipping Customer Address'])}`,
+    `Shipping City: ${normalizeCell(row['Shipping City'])}`,
+    `Shipping State: ${normalizeCell(row['Shipping State'])}`,
+    `Ship Via: ${normalizeCell(row['Ship Via'])}`,
+    `Delivery Date: ${normalizeCell(row['Delivery Date'])}`
+  ];
+  return lines.join('\n');
+}
+
+function removeDeliveryOriginalTaskLinks(description = '') {
+  const original = normalizeCell(description);
+  if (!original) return '';
+  return original
+    .split(/\r?\n/)
+    .filter(line => {
+      const normalized = normalizeUpper(line);
+      return !(
+        normalized.startsWith('ORIGINAL WORK ORDER URL:') ||
+        normalized.startsWith('ORIGINAL JOBS TASK ID:') ||
+        normalized.startsWith('ORIGINAL CLICKUP TASK ID:')
+      );
+    })
+    .join('\n')
+    .trim();
 }
 
 function parseTaskKeyFromName(taskName = '') {
@@ -118,25 +388,248 @@ function parseTaskKeyFromDescription(description = '') {
   return match && match[1] ? normalizeCell(match[1]) : '';
 }
 
+function parseTaskRecordType(description = '') {
+  const text = String(description || '');
+  const match = text.match(/(?:^|\n)\s*Record Type:\s*([^\n\r]+)/i);
+  return match && match[1] ? normalizeUpper(match[1]) : '';
+}
+
+function parseTaskQuoteNumber(description = '') {
+  const text = String(description || '');
+  const parentMatch = text.match(/(?:^|\n)\s*Parent Record Key:\s*Quote-([^\n\r]+)/i);
+  if (parentMatch && parentMatch[1]) {
+    return normalizeCell(parentMatch[1]);
+  }
+
+  const quoteMatch = text.match(/(?:^|\n)\s*W\/O or Quote Number:\s*([^\n\r]+)/i);
+  return quoteMatch && quoteMatch[1] ? normalizeCell(quoteMatch[1]) : '';
+}
+
+function normalizeClickUpStatusToken(value = '') {
+  return normalizeUpper(value).replace(/[^A-Z0-9]+/g, ' ').trim();
+}
+
+function isCompletedStatusLabel(value = '') {
+  const normalized = normalizeClickUpStatusToken(value);
+  if (!normalized) return false;
+  return CLICKUP_COMPLETED_STATUS_TOKENS.some(token => normalized === token || normalized.includes(token));
+}
+
+function getCompletedStatusNamesFromList(list = {}) {
+  const completed = new Set();
+  const statuses = Array.isArray(list?.statuses) ? list.statuses : [];
+  statuses.forEach(status => {
+    const type = normalizeUpper(status?.type);
+    const label = normalizeClickUpStatusToken(status?.status || status?.name || status?.label);
+    if (!label) return;
+    if (type === 'CLOSED' || type.includes('CLOSED') || isCompletedStatusLabel(label)) {
+      completed.add(label);
+    }
+  });
+  return completed;
+}
+
+function normalizeQuoteNumberList(values = []) {
+  return Array.from(
+    new Set(
+      values
+        .map(value => normalizeCell(value))
+        .filter(Boolean)
+    )
+  );
+}
+
+function loadCompletedQuoteNumberCache() {
+  const stored = getReportingConfig(WORK_ORDERS_COMPLETED_QUOTE_NUMBERS_CONFIG_KEY);
+  if (!Array.isArray(stored)) return new Set();
+  return new Set(normalizeQuoteNumberList(stored));
+}
+
+function saveCompletedQuoteNumberCache(quoteNumbers = []) {
+  saveReportingConfig(
+    WORK_ORDERS_COMPLETED_QUOTE_NUMBERS_CONFIG_KEY,
+    normalizeQuoteNumberList(quoteNumbers)
+  );
+}
+
+function mergeCompletedQuoteNumbers(...setsOrArrays) {
+  const merged = new Set();
+  setsOrArrays.forEach(values => {
+    if (!values) return;
+    if (values instanceof Set) {
+      values.forEach(value => {
+        const normalized = normalizeCell(value);
+        if (normalized) merged.add(normalized);
+      });
+      return;
+    }
+    if (Array.isArray(values)) {
+      values.forEach(value => {
+        const normalized = normalizeCell(value);
+        if (normalized) merged.add(normalized);
+      });
+    }
+  });
+  return merged;
+}
+
+async function getQuoteCompletionStateFromClickUp(clickup, completedStatusNames = new Set()) {
+  if (!clickup) {
+    return {
+      completed: new Set(),
+      open: new Set()
+    };
+  }
+
+  const tasks = await clickup.fetchTasksByStatuses([], {
+    includeClosed: true,
+    subtasks: false
+  });
+
+  const quoteStats = new Map();
+  for (const task of tasks) {
+    const description = String(task?.description || '');
+    if (parseTaskRecordType(description) !== 'QUOTE') continue;
+
+    const quoteNumber = parseTaskQuoteNumber(description);
+    if (!quoteNumber) continue;
+
+    const current = quoteStats.get(quoteNumber) || { total: 0, open: 0 };
+    current.total += 1;
+    if (!isCompleteStatus(task?.status?.status || task?.status, completedStatusNames)) {
+      current.open += 1;
+    }
+    quoteStats.set(quoteNumber, current);
+  }
+
+  const completed = new Set();
+  const open = new Set();
+  quoteStats.forEach((stats, quoteNumber) => {
+    if (stats.total > 0 && stats.open === 0) {
+      completed.add(quoteNumber);
+    } else if (stats.open > 0) {
+      open.add(quoteNumber);
+    }
+  });
+
+  return { completed, open };
+}
+
 function parseRowDate(value) {
   const text = normalizeCell(value);
   if (!text) return null;
+  if (!hasExplicitTimeZone(text)) {
+    const localParts = parseLocalDateParts(text);
+    if (localParts) {
+      return zonedDateToUtc(localParts);
+    }
+  }
   const parsed = new Date(text);
   if (Number.isNaN(parsed.getTime())) return null;
   return parsed;
 }
 
-function getZonedParts(date) {
-  const shifted = new Date(date.getTime() + EST_FIXED_OFFSET_MINUTES * 60 * 1000);
-  const weekdayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+function parseOptionalDate(value) {
+  const text = normalizeCell(value);
+  if (!text) return null;
+  return parseRowDate(text);
+}
+
+function toClickUpDateOnlyMs(date) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return null;
+  const parts = getZonedParts(date);
+  const year = Number(parts.year || 0);
+  const month = Number(parts.month || parts.monthNumber || 0);
+  const day = Number(parts.day || 0);
+  if (!year || !month || !day) return null;
+  return Date.UTC(year, month - 1, day);
+}
+
+function buildClickUpDateFieldPayload(date, options = {}) {
+  if (!(date instanceof Date) || Number.isNaN(date.getTime())) return null;
+  if (options?.dateOnly) {
+    const value = toClickUpDateOnlyMs(date);
+    if (value === null) return null;
+    return { value, time: false };
+  }
   return {
-    year: shifted.getUTCFullYear(),
-    month: shifted.getUTCMonth() + 1,
-    day: shifted.getUTCDate(),
-    hour: shifted.getUTCHours(),
-    minute: shifted.getUTCMinutes(),
-    second: shifted.getUTCSeconds(),
-    weekday: weekdayNames[shifted.getUTCDay()] || ''
+    value: Number(date.getTime()),
+    time: true
+  };
+}
+
+function hasExplicitTimeZone(text = '') {
+  return /(?:\b(?:GMT|UTC)\b|Z$|[+-]\d{2}:?\d{2}(?:\s|$|\)))/i.test(String(text).trim());
+}
+
+function applyMeridiem(hour, meridiem = '') {
+  const normalized = normalizeUpper(meridiem);
+  const numericHour = Number(hour || 0);
+  if (normalized === 'AM') {
+    return numericHour === 12 ? 0 : numericHour;
+  }
+  if (normalized === 'PM') {
+    return numericHour === 12 ? 12 : numericHour + 12;
+  }
+  return numericHour;
+}
+
+function parseLocalDateParts(text = '') {
+  const value = String(text || '').trim();
+  const isoMatch = value.match(
+    /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s]+(\d{1,2})(?::(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?)?\s*(AM|PM)?)?$/i
+  );
+  if (isoMatch) {
+    return {
+      year: Number(isoMatch[1]),
+      month: Number(isoMatch[2]),
+      day: Number(isoMatch[3]),
+      hour: applyMeridiem(isoMatch[4] || 0, isoMatch[7]),
+      minute: Number(isoMatch[5] || 0),
+      second: Number(isoMatch[6] || 0)
+    };
+  }
+
+  const usMatch = value.match(
+    /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(?:[,\s]+(\d{1,2})(?::(\d{2})(?::(\d{2})(?:\.\d{1,6})?)?)?\s*(AM|PM)?)?$/i
+  );
+  if (usMatch) {
+    const rawYear = Number(usMatch[3]);
+    return {
+      year: rawYear < 100 ? rawYear + 2000 : rawYear,
+      month: Number(usMatch[1]),
+      day: Number(usMatch[2]),
+      hour: applyMeridiem(usMatch[4] || 0, usMatch[7]),
+      minute: Number(usMatch[5] || 0),
+      second: Number(usMatch[6] || 0)
+    };
+  }
+
+  return null;
+}
+
+function getZonedParts(date) {
+  const parts = getTimeZoneParts(date, WORK_ORDERS_EST_TIME_ZONE);
+  if (!parts) {
+    return {
+      year: 0,
+      month: 0,
+      day: 0,
+      hour: 0,
+      minute: 0,
+      second: 0,
+      weekday: ''
+    };
+  }
+
+  return {
+    year: Number(parts.year || 0),
+    month: Number(parts.monthNumber || 0),
+    day: Number(parts.day || 0),
+    hour: Number(parts.hour || 0),
+    minute: Number(parts.minute || 0),
+    second: Number(parts.second || 0),
+    weekday: parts.weekday || ''
   };
 }
 
@@ -152,15 +645,16 @@ function compareLocalParts(a, b) {
 }
 
 function zonedDateToUtc(localParts) {
-  return new Date(
-    Date.UTC(
-      Number(localParts.year || 0),
-      Number(localParts.month || 1) - 1,
-      Number(localParts.day || 1),
-      Number(localParts.hour || 0) - Math.trunc(EST_FIXED_OFFSET_MINUTES / 60),
-      Number(localParts.minute || 0),
-      0
-    )
+  return timeZoneDateToUtc(
+    {
+      year: localParts.year,
+      month: localParts.month,
+      day: localParts.day,
+      hour: localParts.hour,
+      minute: localParts.minute,
+      second: localParts.second || 0
+    },
+    WORK_ORDERS_EST_TIME_ZONE
   );
 }
 
@@ -169,19 +663,40 @@ function isBusinessWeekday(weekday = '') {
   return ['mon', 'tue', 'wed', 'thu', 'fri'].includes(day);
 }
 
+function addLocalCalendarDays(localParts, days = 1) {
+  const cursor = new Date(
+    Date.UTC(
+      Number(localParts.year || 0),
+      Math.max(0, Number(localParts.month || 1) - 1),
+      Number(localParts.day || 1)
+    )
+  );
+  cursor.setUTCDate(cursor.getUTCDate() + Number(days || 0));
+  return {
+    year: cursor.getUTCFullYear(),
+    month: cursor.getUTCMonth() + 1,
+    day: cursor.getUTCDate()
+  };
+}
+
 function nextBusinessDayParts(baseParts) {
   let cursor = {
     year: baseParts.year,
     month: baseParts.month,
-    day: baseParts.day,
-    hour: 0,
-    minute: 0
+    day: baseParts.day
   };
   for (let i = 0; i < 10; i += 1) {
-    const utc = zonedDateToUtc(cursor);
-    const next = new Date(utc.getTime() + 24 * 60 * 60 * 1000);
-    const parts = getZonedParts(next);
-    cursor = { year: parts.year, month: parts.month, day: parts.day, hour: 0, minute: 0 };
+    cursor = addLocalCalendarDays(cursor, 1);
+    const parts = getZonedParts(
+      zonedDateToUtc({
+        year: cursor.year,
+        month: cursor.month,
+        day: cursor.day,
+        hour: 12,
+        minute: 0,
+        second: 0
+      })
+    );
     if (isBusinessWeekday(parts.weekday)) {
       return cursor;
     }
@@ -189,43 +704,110 @@ function nextBusinessDayParts(baseParts) {
   return cursor;
 }
 
+function startOfBusinessDay(localParts = {}) {
+  return {
+    year: localParts.year,
+    month: localParts.month,
+    day: localParts.day,
+    hour: 8,
+    minute: 0,
+    second: 0
+  };
+}
+
+function minutesSinceMidnight(localParts = {}) {
+  return Number(localParts.hour || 0) * 60 + Number(localParts.minute || 0);
+}
+
+function addBusinessMinutesEst(startDate, minutesToAdd = 0) {
+  let remainingMinutes = Math.max(0, Number(minutesToAdd || 0));
+  let local = getZonedParts(startDate);
+  const businessStartMinute = 8 * 60;
+  const businessEndMinute = 17 * 60;
+
+  if (!isBusinessWeekday(local.weekday) || minutesSinceMidnight(local) >= businessEndMinute) {
+    const nextBiz = nextBusinessDayParts(local);
+    local = getZonedParts(zonedDateToUtc(startOfBusinessDay(nextBiz)));
+  } else if (minutesSinceMidnight(local) < businessStartMinute) {
+    local = getZonedParts(zonedDateToUtc(startOfBusinessDay(local)));
+  }
+
+  for (let i = 0; i < 20; i += 1) {
+    const currentMinute = minutesSinceMidnight(local);
+    const minutesAvailableToday = Math.max(0, businessEndMinute - currentMinute);
+
+    if (remainingMinutes <= minutesAvailableToday) {
+      return zonedDateToUtc({
+        year: local.year,
+        month: local.month,
+        day: local.day,
+        hour: Math.floor((currentMinute + remainingMinutes) / 60),
+        minute: (currentMinute + remainingMinutes) % 60,
+        second: local.second || 0
+      });
+    }
+
+    remainingMinutes -= minutesAvailableToday;
+    const nextBiz = nextBusinessDayParts(local);
+    local = getZonedParts(zonedDateToUtc(startOfBusinessDay(nextBiz)));
+  }
+
+  return null;
+}
+
 function computeDueDate(createdAt, shipVia = '') {
   const created = createdAt instanceof Date ? createdAt : parseRowDate(createdAt);
   if (!created) return null;
-  const local = getZonedParts(created);
   const ship = normalizeUpper(shipVia);
-  const isPriority = PRIORITY_SHIP_VIA.has(ship);
-
-  const startHour = 8;
-  const endHour = isPriority ? 15 : 13;
-  const addHours = isPriority ? 2 : 4;
-
-  const inBusinessDay = isBusinessWeekday(local.weekday);
-  const inWindow = inBusinessDay && local.hour >= startHour && local.hour < endHour;
-  if (inWindow) {
-    return new Date(created.getTime() + addHours * 60 * 60 * 1000);
-  }
-
-  const nextBiz = nextBusinessDayParts(local);
-  const dueLocal = {
-    year: nextBiz.year,
-    month: nextBiz.month,
-    day: nextBiz.day,
-    hour: isPriority ? 10 : 12,
-    minute: 0
-  };
-  return zonedDateToUtc(dueLocal);
+  const isPriority = PRIORITY_DUE_DATE_SHIP_VIA.has(ship);
+  return addBusinessMinutesEst(created, isPriority ? 120 : 240);
 }
 
-function isCompleteStatus(status = '') {
-  const normalized = normalizeUpper(status);
-  return normalized === CLICKUP_COMPLETE_STATUS || normalized === 'COMPLETED';
+function buildOriginalDueDateByWorkOrderNumber(rows = []) {
+  const originalRowByNumber = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (normalizeUpper(row?.['Record Type']) !== 'WORK ORDER') continue;
+    const workOrderNumber = normalizeCell(row?.['W/O or Quote Number']);
+    if (!workOrderNumber) continue;
+    const created = parseRowDate(row?.Created);
+    if (!created) continue;
+    const current = originalRowByNumber.get(workOrderNumber);
+    if (!current || created.getTime() < current.created.getTime()) {
+      originalRowByNumber.set(workOrderNumber, {
+        created,
+        row
+      });
+    }
+  }
+
+  const dueDateByNumber = new Map();
+  for (const [workOrderNumber, original] of originalRowByNumber.entries()) {
+    const dueDate = computeDueDate(original.created, original.row?.['Ship Via']);
+    if (dueDate) dueDateByNumber.set(workOrderNumber, dueDate);
+  }
+  return dueDateByNumber;
+}
+
+function resolveLockedWorkOrderDueDate(row = {}, dueDateByWorkOrderNumber = new Map()) {
+  const workOrderNumber = normalizeCell(row?.['W/O or Quote Number']);
+  if (normalizeUpper(row?.['Record Type']) === 'WORK ORDER' && workOrderNumber) {
+    const lockedDueDate = dueDateByWorkOrderNumber.get(workOrderNumber);
+    if (lockedDueDate instanceof Date) return lockedDueDate;
+  }
+  return computeDueDate(row?.Created, row?.['Ship Via']);
+}
+
+function isCompleteStatus(status = '', completedStatusNames = new Set()) {
+  const normalized = normalizeClickUpStatusToken(status);
+  if (!normalized) return false;
+  if (completedStatusNames instanceof Set && completedStatusNames.has(normalized)) return true;
+  return isCompletedStatusLabel(normalized);
 }
 
 function resolveLocationAssigneeLabel(location = '') {
   const value = normalizeUpper(location);
   if (!value) return '';
-  const keys = ['T1', 'T2', 'C', '1', '2'];
+  const keys = ['T1', 'T2', 'SS', 'C', '1', '2', '3'];
   for (const key of keys) {
     if (value.startsWith(key)) {
       return LOCATION_ASSIGNEE_MAP[key] || '';
@@ -241,14 +823,18 @@ function buildTaskDescription(row = {}) {
     .filter(Boolean);
   const lines = [
     `Record Key: ${buildTaskKey(row)}`,
+    `Parent Record Key: ${buildRecordKey(row)}`,
     `Record Type: ${normalizeCell(row['Record Type'])}`,
     `W/O or Quote Number: ${normalizeCell(row['W/O or Quote Number'])}`,
+    `Line Item ID: ${normalizeCell(row['Line Item ID'])}`,
     `Status: ${normalizeCell(row.Status)}`,
     `Created: ${normalizeCell(row.Created)}`,
+    `Created By: ${normalizeCell(row['Created By'])}`,
     `Customer: ${normalizeCell(row['Shipping Customer Name'] || row['Billing Customer Name'])}`,
     `Ship Via: ${normalizeCell(row['Ship Via'])}`,
     `Location: ${normalizeCell(row.Location)}`,
     `Detail (IPN): ${normalizeCell(row['Detail (IPN)'])}`,
+    `Line Item Description: ${normalizeCell(row['Line Item Description'])}`,
     `Stock #: ${normalizeCell(row['Stock #'])}`,
     `R Number: ${normalizeCell(row['R#'])}`,
     `Notes: ${normalizeCell(row.Notes)}`
@@ -263,6 +849,61 @@ function buildTaskDescription(row = {}) {
 function buildPriorityAlert(shipVia = '') {
   const normalized = normalizeUpper(shipVia);
   return PRIORITY_SHIP_VIA.has(normalized) ? 'Priority' : '';
+}
+
+function buildAlertValues(row = {}, options = {}) {
+  const values = [];
+  const priorityAlert = buildPriorityAlert(row?.['Ship Via']);
+  if (priorityAlert) values.push(priorityAlert);
+  if (options?.multiple) values.push('Multiple');
+  return values;
+}
+
+function buildMultipleWorkOrderNumberSet(rows = []) {
+  const lineKeysByWorkOrder = new Map();
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (normalizeUpper(row?.['Record Type']) !== 'WORK ORDER') continue;
+    if (!isGenuineProductLine(row)) continue;
+    const workOrderNumber = normalizeCell(row?.['W/O or Quote Number']);
+    if (!workOrderNumber) continue;
+    const lineKey =
+      normalizeCell(row?.['Line Item ID']) ||
+      getGenuineProductIpn(row) ||
+      buildTaskKey(row);
+    if (!lineKey) continue;
+    const status = normalizeUpper(row?.Status);
+    if (!isOpenPowerlinkStatus(status)) continue;
+    const lineItemStatus = normalizeCell(row?.['Line Item Status']);
+    if (lineItemStatus && !isOpenPowerlinkStatus(lineItemStatus)) continue;
+    if (!lineKeysByWorkOrder.has(workOrderNumber)) {
+      lineKeysByWorkOrder.set(workOrderNumber, new Set());
+    }
+    lineKeysByWorkOrder.get(workOrderNumber).add(normalizeUpper(lineKey));
+  }
+
+  const out = new Set();
+  for (const [workOrderNumber, lineKeys] of lineKeysByWorkOrder.entries()) {
+    if (lineKeys.size > 1) out.add(workOrderNumber);
+  }
+  return out;
+}
+
+function isMultipleWorkOrderRow(row = {}, multipleWorkOrderNumbers = new Set()) {
+  const workOrderNumber = normalizeCell(row?.['W/O or Quote Number']);
+  return normalizeUpper(row?.['Record Type']) === 'WORK ORDER' &&
+    isGenuineProductLine(row) &&
+    Boolean(workOrderNumber) &&
+    multipleWorkOrderNumbers.has(workOrderNumber);
+}
+
+function normalizeMoneyFieldValue(value = '') {
+  const text = normalizeCell(value);
+  if (!text) return '';
+  const numericText = text.replace(/[^0-9.-]/g, '');
+  if (!numericText) return '';
+  const numericValue = Number(numericText);
+  if (!Number.isFinite(numericValue)) return text;
+  return numericValue;
 }
 
 function toSheetRowObject(input = {}) {
@@ -329,7 +970,7 @@ async function ensureSheetExists(sheets, spreadsheetId, sheetName) {
 async function readExistingRows(sheets, spreadsheetId, sheetName) {
   const response = await sheets.spreadsheets.values.get({
     spreadsheetId,
-    range: `${sheetName}!A:Z`
+    range: `${sheetName}!A:AZ`
   });
   const values = Array.isArray(response?.data?.values) ? response.data.values : [];
   if (!values.length) {
@@ -344,7 +985,7 @@ async function readExistingRows(sheets, spreadsheetId, sheetName) {
     const row = {};
     WORK_ORDERS_HEADERS.forEach((header, index) => {
       const sourceIndex = sourceHeaders.indexOf(header);
-      const value = sourceIndex >= 0 ? line[sourceIndex] : line[index];
+      const value = sourceIndex >= 0 ? line[sourceIndex] : '';
       row[header] = normalizeCell(value);
     });
     return row;
@@ -364,7 +1005,7 @@ async function overwriteSheetSnapshot(sheets, spreadsheetId, sheetName, rows) {
 
   await sheets.spreadsheets.values.clear({
     spreadsheetId,
-    range: `${sheetName}!A:Z`
+    range: `${sheetName}!A:AZ`
   });
 
   await sheets.spreadsheets.values.update({
@@ -393,10 +1034,17 @@ function buildTaskMap(tasks = []) {
   return map;
 }
 
+function extractFieldArray(data = {}) {
+  if (Array.isArray(data)) return data;
+  if (Array.isArray(data?.fields)) return data.fields;
+  if (Array.isArray(data?.custom_fields)) return data.custom_fields;
+  return [];
+}
+
 function getCustomFieldMetaMap(listData = {}) {
   const map = new Map();
   const canonicalMap = new Map();
-  const fields = Array.isArray(listData?.fields) ? listData.fields : [];
+  const fields = extractFieldArray(listData);
   fields.forEach(field => {
     const rawName = normalizeCell(field?.name);
     const name = normalizeUpper(rawName);
@@ -508,10 +1156,15 @@ function resolveLabelOptionId(fieldMeta = null, targetLabel = '') {
   return String(option.id || option.orderindex || '').trim() || null;
 }
 
-function buildTaskCustomFields(row = {}, fieldMetaLookup = null, dueDate = null) {
+function buildTaskCustomFields(row = {}, fieldMetaLookup = null, dueDate = null, options = {}) {
+  const includeClearFields = Boolean(options?.includeClearFields);
   const resolvedAssignee = resolveLocationAssigneeLabel(row.Location);
   const rawLocation = normalizeCell(row.Location);
+  const rawDeliveryDate = normalizeCell(row['Delivery Date']);
   const rowKey = buildRecordKey(row);
+  const alertValue = buildAlertValues(row, {
+    multiple: Boolean(options?.multipleWorkOrder)
+  });
   if (rawLocation && !resolvedAssignee) {
     console.warn(`[WorkOrders] No assignee mapping found for Location: ${rawLocation}`);
   } else if (resolvedAssignee) {
@@ -522,10 +1175,16 @@ function buildTaskCustomFields(row = {}, fieldMetaLookup = null, dueDate = null)
     [WORK_ORDERS_TASK_FIELD_NAMES.customer]: normalizeCell(
       row['Shipping Customer Name'] || row['Billing Customer Name']
     ),
+    [WORK_ORDERS_TASK_FIELD_NAMES.createdBy]: normalizeCell(row['Created By']),
     [WORK_ORDERS_TASK_FIELD_NAMES.shipVia]: normalizeCell(row['Ship Via']),
-    [WORK_ORDERS_TASK_FIELD_NAMES.alert]: buildPriorityAlert(row['Ship Via']),
+    [WORK_ORDERS_TASK_FIELD_NAMES.alert]: alertValue,
     [WORK_ORDERS_TASK_FIELD_NAMES.location]: normalizeCell(row.Location),
     [WORK_ORDERS_TASK_FIELD_NAMES.detail]: normalizeCell(row['Detail (IPN)']),
+    [WORK_ORDERS_TASK_FIELD_NAMES.deliveryDate]: parseOptionalDate(rawDeliveryDate),
+    [WORK_ORDERS_TASK_FIELD_NAMES.woQuoteNumber]: normalizeCell(row['W/O or Quote Number']),
+    [WORK_ORDERS_TASK_FIELD_NAMES.totalPrice]: normalizeCell(row['Amount (Total)']),
+    [WORK_ORDERS_TASK_FIELD_NAMES.poNumber]: normalizeCell(row['Customer PO']),
+    [WORK_ORDERS_TASK_FIELD_NAMES.ebayOrderNumber]: normalizeCell(row['eBay Order Number']),
     [WORK_ORDERS_TASK_FIELD_NAMES.stock]: normalizeCell(row['Stock #']),
     [WORK_ORDERS_TASK_FIELD_NAMES.rNumber]: normalizeCell(row['R#']),
     [WORK_ORDERS_TASK_FIELD_NAMES.notes]: normalizeCell(row.Notes),
@@ -537,8 +1196,39 @@ function buildTaskCustomFields(row = {}, fieldMetaLookup = null, dueDate = null)
   const missingFieldNames = [];
   for (const [name, value] of Object.entries(valuesByFieldName)) {
     const fieldMeta = resolveCustomFieldMeta(fieldMetaLookup, name);
-    if (!fieldMeta || value === '') {
-      if (!fieldMeta && value !== '' && name !== 'Due Date') missingFieldNames.push(name);
+    if (
+      fieldMeta &&
+      includeClearFields &&
+      name === WORK_ORDERS_TASK_FIELD_NAMES.deliveryDate &&
+      rawDeliveryDate === '' &&
+      value === null
+    ) {
+      customFields.push({
+        id: fieldMeta.id,
+        clear: true,
+        fieldName: name,
+        fieldType: normalizeUpper(fieldMeta?.type)
+      });
+      continue;
+    }
+    if (
+      fieldMeta &&
+      includeClearFields &&
+      name === WORK_ORDERS_TASK_FIELD_NAMES.alert &&
+      Array.isArray(value) &&
+      value.length === 0
+    ) {
+      customFields.push({
+        id: fieldMeta.id,
+        clear: true,
+        fieldName: name,
+        fieldType: normalizeUpper(fieldMeta?.type)
+      });
+      continue;
+    }
+    if (!fieldMeta || value === '' || value === null || (Array.isArray(value) && value.length === 0)) {
+      const hasMissingValue = Array.isArray(value) ? value.length > 0 : value !== '';
+      if (!fieldMeta && hasMissingValue && name !== 'Due Date') missingFieldNames.push(name);
       continue;
     }
 
@@ -546,19 +1236,61 @@ function buildTaskCustomFields(row = {}, fieldMetaLookup = null, dueDate = null)
     const fieldType = normalizeUpper(fieldMeta?.type);
     if (fieldType === 'DATE') {
       if (!(value instanceof Date) || Number.isNaN(value.getTime())) continue;
+      const datePayload = buildClickUpDateFieldPayload(value, {
+        dateOnly: name === WORK_ORDERS_TASK_FIELD_NAMES.deliveryDate
+      });
+      if (!datePayload) continue;
+      customFields.push({
+        id: fieldMeta.id,
+        payload: datePayload,
+        fieldName: name,
+        fieldType
+      });
+      continue;
+    }
+    if (name === WORK_ORDERS_TASK_FIELD_NAMES.totalPrice && (fieldType === 'NUMBER' || fieldType === 'CURRENCY')) {
+      fieldValue = normalizeMoneyFieldValue(value);
+      if (fieldValue === '') continue;
+    }
+    if (fieldType === 'LABELS') {
+      const rawValues = Array.isArray(value) ? value : [value];
+      const labelIds = rawValues
+        .map(item => resolveLabelOptionId(fieldMeta, item))
+        .filter(Boolean);
+      if (labelIds.length === 0) {
+        if (name === WORK_ORDERS_TASK_FIELD_NAMES.assignee || name === WORK_ORDERS_TASK_FIELD_NAMES.alert) {
+          const options = Array.isArray(fieldMeta?.type_config?.options) ? fieldMeta.type_config.options : [];
+          const optionNames = options
+            .map(opt => normalizeCell(opt?.label || opt?.name || ''))
+            .filter(Boolean)
+            .join(', ');
+          console.warn(
+            `[WorkOrders] Label option not found. value='${rawValues.join(', ')}', fieldName='${name}', fieldType='${fieldType}', options='${optionNames}'`
+          );
+        }
+        continue;
+      }
       customFields.push({
         id: fieldMeta.id,
         payload: {
-          value: Number(value.getTime()),
-          time: true
+          value: Array.from(new Set(labelIds))
         },
         fieldName: name,
         fieldType
       });
       continue;
     }
+    if (Array.isArray(fieldValue)) {
+      fieldValue = fieldValue.map(item => normalizeCell(item)).filter(Boolean).join(', ');
+      if (!fieldValue) continue;
+    }
     if (fieldType === 'DROP_DOWN') {
-      const optionId = resolveDropdownOptionId(fieldMeta, value);
+      let optionId = resolveDropdownOptionId(fieldMeta, fieldValue);
+      if (!optionId && name === WORK_ORDERS_TASK_FIELD_NAMES.alert && Array.isArray(value)) {
+        const fallbackAlertValue = value.includes('Multiple') ? 'Multiple' : value[0];
+        optionId = resolveDropdownOptionId(fieldMeta, fallbackAlertValue);
+        if (optionId) fieldValue = fallbackAlertValue;
+      }
       if (!optionId) {
         if (name === WORK_ORDERS_TASK_FIELD_NAMES.assignee) {
           const options = Array.isArray(fieldMeta?.type_config?.options) ? fieldMeta.type_config.options : [];
@@ -578,36 +1310,6 @@ function buildTaskCustomFields(row = {}, fieldMetaLookup = null, dueDate = null)
         );
       }
       fieldValue = optionId;
-    }
-    if (fieldType === 'LABELS') {
-      const labelId = resolveLabelOptionId(fieldMeta, value);
-      if (!labelId) {
-        if (name === WORK_ORDERS_TASK_FIELD_NAMES.assignee) {
-          const options = Array.isArray(fieldMeta?.type_config?.options) ? fieldMeta.type_config.options : [];
-          const optionNames = options
-            .map(opt => normalizeCell(opt?.label || opt?.name || ''))
-            .filter(Boolean)
-            .join(', ');
-          console.warn(
-            `[WorkOrders] Assignee label option not found. value='${value}', fieldType='${fieldType}', options='${optionNames}'`
-          );
-        }
-        continue;
-      }
-      if (name === WORK_ORDERS_TASK_FIELD_NAMES.assignee) {
-        console.log(
-          `[WorkOrders] Assignee label resolved. value='${value}', optionId='${labelId}', fieldId='${normalizeCell(fieldMeta?.id)}'`
-        );
-      }
-      customFields.push({
-        id: fieldMeta.id,
-        payload: {
-          value: [labelId]
-        },
-        fieldName: name,
-        fieldType
-      });
-      continue;
     }
     if (
       name === WORK_ORDERS_TASK_FIELD_NAMES.assignee &&
@@ -635,6 +1337,264 @@ function buildTaskCustomFields(row = {}, fieldMetaLookup = null, dueDate = null)
   }
 
   return customFields;
+}
+
+function buildDeliveryAutomationCustomFieldsFromValues(valuesByFieldName = {}, fieldMetaLookup = null, options = {}) {
+  const includeClearFields = Boolean(options?.includeClearFields);
+  const rowKey = normalizeCell(options?.rowKey);
+  const rawValuesByFieldName = options?.rawValuesByFieldName || {};
+
+  const customFields = [];
+  const missingFieldNames = [];
+  for (const [name, value] of Object.entries(valuesByFieldName)) {
+    const fieldMeta = resolveCustomFieldMeta(fieldMetaLookup, name);
+    const rawValue = Object.prototype.hasOwnProperty.call(rawValuesByFieldName, name)
+      ? normalizeCell(rawValuesByFieldName[name])
+      : normalizeCell(value);
+
+    if (!fieldMeta) {
+      if (rawValue !== '') missingFieldNames.push(name);
+      continue;
+    }
+
+    const fieldType = normalizeUpper(fieldMeta?.type);
+    if (rawValue === '' || value === null) {
+      if (includeClearFields) {
+        customFields.push({
+          id: fieldMeta.id,
+          clear: true,
+          fieldName: name,
+          fieldType
+        });
+      }
+      continue;
+    }
+
+    if (fieldType === 'DATE') {
+      if (!(value instanceof Date) || Number.isNaN(value.getTime())) continue;
+      const datePayload = buildClickUpDateFieldPayload(value, {
+        dateOnly: name === 'Delivery Date'
+      });
+      if (!datePayload) continue;
+      customFields.push({
+        id: fieldMeta.id,
+        payload: datePayload,
+        fieldName: name,
+        fieldType
+      });
+      continue;
+    }
+
+    if (fieldType === 'DROP_DOWN') {
+      const matchingOptions = (fieldMeta.type_config?.options || []).filter(option =>
+        normalizeUpper(option?.name) === normalizeUpper(rawValue));
+      const optionId = matchingOptions.length === 1 ? normalizeCell(matchingOptions[0].id) : '';
+      if (!optionId) {
+        const message = `Delivery Automation dropdown option missing or ambiguous for ${rowKey || 'unknown'}: field='${name}', value='${rawValue}'. Field was not changed.`;
+        console.warn(`[WorkOrders] ${message}`);
+        if (Array.isArray(options.result?.errors)) options.result.errors.push(message);
+        continue;
+      }
+      customFields.push({ id: fieldMeta.id, value: optionId, fieldName: name, fieldType });
+      continue;
+    }
+
+    customFields.push({
+      id: fieldMeta.id,
+      value: normalizeCell(value),
+      fieldName: name,
+      fieldType
+    });
+  }
+
+  if (missingFieldNames.length > 0) {
+    console.warn(
+      `[WorkOrders] Missing Delivery Automation custom fields for ${rowKey || 'unknown'}: ${missingFieldNames.join(', ')}`
+    );
+  }
+
+  return customFields;
+}
+
+function buildDeliveryAutomationCustomFields(row = {}, fieldMetaLookup = null, options = {}) {
+  return buildDeliveryAutomationCustomFieldsFromValues(
+    {
+      RNumber: normalizeCell(row['R#']),
+      'Billing Name': normalizeCell(row['Billing Customer Name']),
+      'Shipping Name': normalizeCell(row['Shipping Customer Name']),
+      'Shipping Address': normalizeCell(row['Shipping Customer Address']),
+      'Shipping City': normalizeCell(row['Shipping City']),
+      'Shipping State': normalizeCell(row['Shipping State']),
+      'Ship Via': normalizeCell(row['Ship Via']),
+      'Delivery Date': parseOptionalDate(row['Delivery Date']),
+      'Line Item Description': normalizeCell(row['Line Item Description'])
+    },
+    fieldMetaLookup,
+    {
+      ...options,
+      rowKey: buildTaskKey(row),
+      rawValuesByFieldName: {
+        'Delivery Date': normalizeCell(row['Delivery Date']),
+        'Line Item Description': normalizeCell(row['Line Item Description'])
+      }
+    }
+  );
+}
+
+function getDescriptionFieldValues(description = '') {
+  const values = new Map();
+  String(description || '')
+    .split(/\r?\n/)
+    .forEach(line => {
+      const separatorIndex = line.indexOf(':');
+      if (separatorIndex <= 0) return;
+      const key = canonicalFieldName(line.slice(0, separatorIndex));
+      if (!key || values.has(key)) return;
+      values.set(key, normalizeCell(line.slice(separatorIndex + 1)));
+    });
+  return values;
+}
+
+function getDescriptionValue(values = new Map(), names = []) {
+  for (const name of names) {
+    const value = values.get(canonicalFieldName(name));
+    if (normalizeCell(value)) return normalizeCell(value);
+  }
+  return '';
+}
+
+function buildDeliveryAutomationCustomFieldsFromTaskDescription(task = {}, fieldMetaLookup = null) {
+  const description = task?.description || task?.text_content || '';
+  const values = getDescriptionFieldValues(description);
+  const deliveryDate = getDescriptionValue(values, ['Delivery Date']);
+  return buildDeliveryAutomationCustomFieldsFromValues(
+    {
+      RNumber: getDescriptionValue(values, ['RNumber', 'R Number', 'R#']),
+      'Billing Name': getDescriptionValue(values, ['Billing Name', 'Billing Customer Name']),
+      'Shipping Name': getDescriptionValue(values, ['Shipping Name', 'Shipping Customer Name']),
+      'Shipping Address': getDescriptionValue(values, ['Shipping Address', 'Shipping Customer Address']),
+      'Shipping City': getDescriptionValue(values, ['Shipping City']),
+      'Shipping State': getDescriptionValue(values, ['Shipping State']),
+      'Ship Via': getDescriptionValue(values, ['Ship Via']),
+      'Delivery Date': parseOptionalDate(deliveryDate),
+      'Line Item Description': getDescriptionValue(values, ['Line Item Description'])
+    },
+    fieldMetaLookup,
+    {
+      includeClearFields: false,
+      rowKey: extractTaskKey(task) || normalizeCell(task?.name || task?.id),
+      rawValuesByFieldName: {
+        'Delivery Date': deliveryDate,
+        'Line Item Description': getDescriptionValue(values, ['Line Item Description'])
+      }
+    }
+  );
+}
+
+function buildClickUpCreateCustomFields(customFields = []) {
+  if (!Array.isArray(customFields)) return [];
+  return customFields
+    .filter(field => !field?.clear && normalizeCell(field?.id))
+    .map(field => {
+      const value = field && typeof field.payload === 'object' && field.payload !== null
+        ? field.payload.value
+        : field.value;
+      return {
+        id: field.id,
+        value
+      };
+    })
+    .filter(field => field.value !== '' && field.value !== null && field.value !== undefined);
+}
+
+function getMissingDeliveryAutomationCustomFieldNames(fieldMetaLookup = null) {
+  return DELIVERY_AUTOMATION_CUSTOM_FIELD_NAMES.filter(
+    fieldName => !resolveCustomFieldMeta(fieldMetaLookup, fieldName)
+  );
+}
+
+async function hydrateClickUpTasks(clickup, tasks = [], result = null, context = '') {
+  const hydrated = [];
+  for (const task of Array.isArray(tasks) ? tasks : []) {
+    const taskId = normalizeCell(task?.id);
+    if (!taskId) {
+      hydrated.push(task);
+      continue;
+    }
+    try {
+      const detail = await clickup.getTask(taskId);
+      hydrated.push({ ...task, ...(detail || {}) });
+    } catch (error) {
+      const message = getClickUpErrorMessage(error);
+      if (result && Array.isArray(result.errors)) {
+        result.errors.push(`${context || 'ClickUp task hydrate'} failed for ${taskId}: ${message}`);
+      }
+      hydrated.push(task);
+    }
+  }
+  return hydrated;
+}
+
+async function resolveDeliveryAutomationFieldMeta(clickup, listData = {}, tasks = [], result = null, listId = '') {
+  let fieldMeta = getCustomFieldMetaMap(listData);
+
+  try {
+    const fieldResponse = await clickup.getListCustomFields();
+    const apiFieldMeta = getCustomFieldMetaMap({ fields: extractFieldArray(fieldResponse) });
+    fieldMeta = mergeFieldMetaLookups(fieldMeta, apiFieldMeta);
+    console.log(
+      `[WorkOrders] Delivery Automation list field endpoint discovered: ${
+        Array.isArray(apiFieldMeta.fields) ? apiFieldMeta.fields.length : 0
+      }`
+    );
+  } catch (error) {
+    console.warn(`[WorkOrders] Delivery Automation list field endpoint failed: ${getClickUpErrorMessage(error)}`);
+  }
+
+  let missing = getMissingDeliveryAutomationCustomFieldNames(fieldMeta);
+  if (missing.length > 0 && Array.isArray(tasks) && tasks.length > 0) {
+    for (const task of tasks.slice(0, 5)) {
+      const taskFieldMeta = buildFieldMetaLookupFromTask(task);
+      fieldMeta = mergeFieldMetaLookups(fieldMeta, taskFieldMeta);
+      missing = getMissingDeliveryAutomationCustomFieldNames(fieldMeta);
+      if (missing.length === 0) break;
+    }
+  }
+
+  missing = getMissingDeliveryAutomationCustomFieldNames(fieldMeta);
+  if (missing.length > 0) {
+    const availableFieldNames = (fieldMeta.fields || [])
+      .map(field => normalizeCell(field?.name))
+      .filter(Boolean)
+      .join(', ');
+    if (result && Array.isArray(result.errors)) {
+      result.errors.push(
+        `Delivery Automation custom fields missing from list ${listId}: ${missing.join(', ')}. Available fields: ${
+          availableFieldNames || 'none'
+        }`
+      );
+    }
+  }
+
+  return fieldMeta;
+}
+
+function buildDeliveryLinkCleanupCustomFields(existingTask = {}, fieldMetaLookup = null) {
+  const fieldMeta = resolveCustomFieldMeta(fieldMetaLookup, 'Original ClickUp Task ID');
+  if (!fieldMeta?.id) return [];
+
+  const existingField = getTaskCustomFieldById(existingTask, fieldMeta.id);
+  const existingValue = extractTaskFieldRawComparableValue(existingField);
+  if (!existingValue) return [];
+
+  return [
+    {
+      id: fieldMeta.id,
+      clear: true,
+      fieldName: 'Original ClickUp Task ID',
+      fieldType: normalizeUpper(fieldMeta?.type)
+    }
+  ];
 }
 
 function getTaskCustomFieldById(task = {}, fieldId = '') {
@@ -791,6 +1751,7 @@ function extractTaskFieldRawComparableValue(taskField = null) {
 
 function extractPlannedFieldComparableValue(plannedField = null) {
   if (!plannedField || typeof plannedField !== 'object') return '';
+  if (plannedField.clear) return '';
   const plannedFieldType = normalizeUpper(plannedField?.fieldType);
   const options = Array.isArray(plannedField?.options) ? plannedField.options : [];
   if (plannedFieldType === 'DATE') {
@@ -861,6 +1822,16 @@ function buildChangedTaskPayload(existingTask = {}, taskPayload = {}) {
     }
   }
 
+  return changes;
+}
+
+function buildChangedDeliveryTaskPayload(existingTask = {}, taskPayload = {}) {
+  const changes = buildChangedTaskPayload(existingTask, taskPayload);
+  const existingStatus = normalizeUpper(existingTask?.status?.status || existingTask?.status);
+  const desiredStatus = normalizeUpper(taskPayload?.status);
+  if (desiredStatus && desiredStatus !== existingStatus) {
+    changes.status = normalizeCell(taskPayload.status);
+  }
   return changes;
 }
 
@@ -1003,23 +1974,25 @@ async function applyTaskCustomFields(clickup, taskId, customFields = [], recordK
     const fieldId = normalizeCell(field?.id);
     if (!fieldId) continue;
     try {
+      if (field?.clear) {
+        await clickup.request('DELETE', `/task/${encodeURIComponent(id)}/field/${encodeURIComponent(fieldId)}`);
+        updatedCount += 1;
+        continue;
+      }
       const body = field && typeof field.payload === 'object' && field.payload !== null
         ? field.payload
         : { value: field.value };
-      await clickup.request('POST', `/task/${id}/field/${fieldId}`, {
+      await clickup.request('POST', `/task/${encodeURIComponent(id)}/field/${encodeURIComponent(fieldId)}`, {
         data: body
       });
       updatedCount += 1;
     } catch (error) {
-      const message =
-        error?.response?.data?.err ||
-        error?.response?.data?.error ||
-        error?.message ||
-        String(error);
-      console.error(`[WorkOrders] Custom field write failed for ${recordKey || id} (field=${fieldId}): ${message}`);
+      const fieldName = normalizeCell(field?.fieldName) || fieldId;
+      const message = getClickUpErrorMessage(error);
+      console.error(`[WorkOrders] Custom field write failed for ${recordKey || id} (field=${fieldName}, id=${fieldId}): ${message}`);
       if (result && Array.isArray(result.errors)) {
         result.errors.push(
-          `ClickUp custom field update failed for ${recordKey || id} (field=${fieldId}): ${message}`
+          `ClickUp custom field update failed for ${recordKey || id} (field=${fieldName}, id=${fieldId}): ${message}`
         );
       }
     }
@@ -1058,7 +2031,9 @@ async function syncRowsToClickUp({
     updated: 0,
     skippedUnchanged: 0,
     closed: 0,
+    issueAssignments: 0,
     skippedCompleteQuotes: 0,
+    skippedCompleteQuoteNumbers: [],
     verifiedTasks: 0,
     verifiedFields: 0,
     verifyMismatches: 0,
@@ -1078,6 +2053,7 @@ async function syncRowsToClickUp({
 
   const list = await clickup.getList();
   let customFieldMeta = getCustomFieldMetaMap(list);
+  const completedStatusNames = getCompletedStatusNamesFromList(list);
   const tasks = await clickup.fetchTasksByStatuses([], {
     includeClosed: true,
     subtasks: false
@@ -1127,6 +2103,9 @@ async function syncRowsToClickUp({
   );
   const listFieldCount = Array.isArray(customFieldMeta.fields) ? customFieldMeta.fields.length : 0;
   console.log(`[WorkOrders] ClickUp list field metadata discovered: ${listFieldCount}`);
+  console.log(
+    `[WorkOrders] ClickUp completed statuses detected: ${Array.from(completedStatusNames).join(', ') || 'none'}`
+  );
 
   if (listFieldCount === 0 && tasks.length > 0) {
     try {
@@ -1149,8 +2128,20 @@ async function syncRowsToClickUp({
   for (const row of latestRows) {
     const key = buildTaskKey(row);
     if (!key) continue;
+    if (!isGenuineProductLine(row)) {
+      console.log(`[WorkOrders] Row skipped before ClickUp sync (non-product or missing IPN): ${key}`);
+      continue;
+    }
+    if (!isEligibleWorkOrdersSourceRow(row)) {
+      console.log(`[WorkOrders] Row skipped before ClickUp sync (not open/eligible): ${key}`);
+      continue;
+    }
     const existingTask = taskByKey.get(key);
-    if (isCheckPartQuote(row) && existingTask && isCompleteStatus(existingTask?.status?.status || existingTask?.status)) {
+    if (isCheckPartQuote(row) && existingTask && isCompleteStatus(existingTask?.status?.status || existingTask?.status, completedStatusNames)) {
+      const quoteNumber = normalizeCell(row['W/O or Quote Number']);
+      if (quoteNumber && !result.skippedCompleteQuoteNumbers.includes(quoteNumber)) {
+        result.skippedCompleteQuoteNumbers.push(quoteNumber);
+      }
       result.skippedCompleteQuotes += 1;
       continue;
     }
@@ -1165,13 +2156,19 @@ async function syncRowsToClickUp({
     seenRowKeys.add(key);
     uniqueFilteredRows.push(row);
   }
+  const dueDateByWorkOrderNumber = buildOriginalDueDateByWorkOrderNumber(uniqueFilteredRows);
+  const multipleWorkOrderNumbers = buildMultipleWorkOrderNumberSet(uniqueFilteredRows);
 
   await mapWithConcurrency(uniqueFilteredRows, async row => {
     const key = buildTaskKey(row);
     if (!key) return;
     const existingTask = taskByKey.get(key);
-    const dueDate = computeDueDate(row.Created, row['Ship Via']);
-    const customFields = buildTaskCustomFields(row, customFieldMeta, dueDate).map(field => {
+    const isCancellation = isCanceledCustomerPo(row);
+    const dueDate = resolveLockedWorkOrderDueDate(row, dueDateByWorkOrderNumber);
+    const customFields = buildTaskCustomFields(row, customFieldMeta, dueDate, {
+      includeClearFields: Boolean(existingTask),
+      multipleWorkOrder: isMultipleWorkOrderRow(row, multipleWorkOrderNumbers)
+    }).map(field => {
       const fieldMeta = resolveCustomFieldMeta(customFieldMeta, field.fieldName);
       const options = Array.isArray(fieldMeta?.type_config?.options) ? fieldMeta.type_config.options : [];
       return {
@@ -1197,7 +2194,7 @@ async function syncRowsToClickUp({
       if (!existingTask) {
         const createPayload = {
           ...taskPayload,
-          status: CLICKUP_OPEN_STATUS
+          status: isCancellation ? CLICKUP_CANCELED_STATUS : CLICKUP_OPEN_STATUS
         };
         let createdTask = null;
         try {
@@ -1205,7 +2202,7 @@ async function syncRowsToClickUp({
             data: createPayload
           });
         } catch (createError) {
-          if (Number(createError?.response?.status || 0) === 400) {
+          if (!isCancellation && Number(createError?.response?.status || 0) === 400) {
             const fallbackPayload = { ...createPayload };
             delete fallbackPayload.status;
             createdTask = await clickup.request('POST', `/list/${clickupListId}/task`, {
@@ -1227,12 +2224,21 @@ async function syncRowsToClickUp({
           if (resolvedAssignee && assigneeField?.id && reserveAssigneeVerificationSlot()) {
             await verifyAssigneeFieldValue(clickup, createdTaskId, assigneeField.id, resolvedAssignee, key);
           }
-          console.log(`[WorkOrders] Task created: ${key}`);
+          console.log(
+            `[WorkOrders] Task created${isCancellation ? ' as CANCELED' : ''}: ${key}`
+          );
         }
         result.created += 1;
       } else {
-        if (!isCompleteStatus(existingTask?.status?.status || existingTask?.status)) {
+        const existingStatus = existingTask?.status?.status || existingTask?.status;
+        const issueAssigneePatch = !isCancellation && isIssueStatus(existingStatus)
+          ? buildAssigneePatch(existingTask, getIssueAssigneeIds(row))
+          : null;
+        if (isCancellation || !isCompleteStatus(existingStatus, completedStatusNames)) {
           const changedTaskPayload = buildChangedTaskPayload(existingTask, taskPayload);
+          if (isCancellation && !isCanceledStatus(existingStatus)) {
+            changedTaskPayload.status = CLICKUP_CANCELED_STATUS;
+          }
           const changedCustomFields = customFields.filter(field => hasCustomFieldChanged(existingTask, field));
           if (changedCustomFields.length > 0) {
             const changedNames = changedCustomFields
@@ -1242,7 +2248,11 @@ async function syncRowsToClickUp({
             console.log(`[WorkOrders] Changed custom fields for ${key}: ${changedNames}`);
           }
 
-          if (Object.keys(changedTaskPayload).length === 0 && changedCustomFields.length === 0) {
+          if (
+            Object.keys(changedTaskPayload).length === 0 &&
+            changedCustomFields.length === 0 &&
+            !issueAssigneePatch
+          ) {
             console.log(`[WorkOrders] Task skipped (unchanged): ${key}`);
             result.skippedUnchanged += 1;
             return;
@@ -1266,7 +2276,14 @@ async function syncRowsToClickUp({
           if (resolvedAssignee && assigneeField?.id && reserveAssigneeVerificationSlot()) {
             await verifyAssigneeFieldValue(clickup, existingTask.id, assigneeField.id, resolvedAssignee, key);
           }
-          console.log(`[WorkOrders] Task updated: ${key}`);
+          if (issueAssigneePatch) {
+            await clickup.updateTaskAssignees(existingTask.id, issueAssigneePatch);
+            console.log(
+              `[WorkOrders] ISSUE assignees updated for ${key}: add=${issueAssigneePatch.add.join(',') || 'none'}, rem=${issueAssigneePatch.rem.join(',') || 'none'}`
+            );
+            result.issueAssignments += 1;
+          }
+          console.log(`[WorkOrders] Task updated${isCancellation ? ' / canceled' : ''}: ${key}`);
           result.updated += 1;
         } else {
           console.log(`[WorkOrders] Task skipped (status preserved): ${key}`);
@@ -1285,7 +2302,8 @@ async function syncRowsToClickUp({
   const latestKeys = new Set(uniqueFilteredRows.map(row => buildTaskKey(row)).filter(Boolean));
   for (const [key, task] of taskByKey.entries()) {
     if (latestKeys.has(key)) continue;
-    if (isCompleteStatus(task?.status?.status || task?.status)) continue;
+    if (isCanceledStatus(task?.status?.status || task?.status)) continue;
+    if (isCompleteStatus(task?.status?.status || task?.status, completedStatusNames)) continue;
     try {
       await clickup.updateTaskStatus(task.id, CLICKUP_COMPLETE_STATUS);
       console.log(`[WorkOrders] Task completed (no longer active): ${key}`);
@@ -1310,6 +2328,229 @@ async function syncRowsToClickUp({
   };
 }
 
+let deliverySyncTail = Promise.resolve();
+
+function syncRowsToDeliveryAutomation(options) {
+  const run = deliverySyncTail.then(() => syncRowsToDeliveryAutomationOnce(options));
+  deliverySyncTail = run.then(() => undefined, () => undefined);
+  return run;
+}
+
+async function syncRowsToDeliveryAutomationOnce({
+  clickupToken = '',
+  mainClickupListId = '',
+  deliveryClickupListId = DELIVERY_AUTOMATION_LIST_ID,
+  latestRows = []
+}) {
+  const result = {
+    enabled: false,
+    created: 0,
+    updated: 0,
+    completed: 0,
+    skippedUnchanged: 0,
+    errors: []
+  };
+
+  const normalizedDeliveryClickupListId = normalizeClickUpApiListId(deliveryClickupListId);
+  if (!normalizeCell(clickupToken) || !normalizeCell(mainClickupListId) || !normalizeCell(normalizedDeliveryClickupListId)) {
+    return result;
+  }
+  result.enabled = true;
+
+  const deliveryClickup = new ClickUpService({
+    token: clickupToken,
+    listId: normalizedDeliveryClickupListId
+  });
+
+  let deliveryList = null;
+  let deliveryTasks = [];
+  try {
+    deliveryList = await deliveryClickup.getList();
+    deliveryTasks = await deliveryClickup.fetchTasksByStatuses([], {
+      includeClosed: true,
+      subtasks: false
+    });
+  } catch (error) {
+    result.errors.push(`Delivery Automation setup failed: ${getClickUpErrorMessage(error)}`);
+    return result;
+  }
+  deliveryTasks = await hydrateClickUpTasks(deliveryClickup, deliveryTasks, result, 'Delivery Automation task hydrate');
+  const deliveryFieldMeta = await resolveDeliveryAutomationFieldMeta(
+    deliveryClickup,
+    deliveryList,
+    deliveryTasks,
+    result,
+    normalizedDeliveryClickupListId
+  );
+  const deliveryTaskByKey = buildTaskMap(deliveryTasks);
+  const deliveryTaskIdsByKey = new Map();
+  for (const task of deliveryTasks) {
+    const key = extractTaskKey(task);
+    if (!key) continue;
+    if (!deliveryTaskIdsByKey.has(key)) deliveryTaskIdsByKey.set(key, []);
+    deliveryTaskIdsByKey.get(key).push(normalizeCell(task?.id));
+  }
+  const duplicateKeys = new Set();
+  const duplicateTaskIds = new Set();
+  for (const [key, ids] of deliveryTaskIdsByKey) {
+    if (ids.length < 2) continue;
+    duplicateKeys.add(key);
+    ids.forEach(id => duplicateTaskIds.add(id));
+    result.errors.push(`Delivery Automation duplicate record key ${key}: task IDs ${ids.join(', ')}. Review manually; no task was changed or deleted.`);
+  }
+  const deliveryTaskIdsSyncedFromRows = new Set();
+
+  const uniqueEligibleRows = [];
+  const seenKeys = new Set();
+  for (const row of latestRows) {
+    if (!isDeliveryAutomationEligibleRow(row)) continue;
+    const key = buildTaskKey(row);
+    if (!key || seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    uniqueEligibleRows.push(row);
+  }
+  for (const row of uniqueEligibleRows) {
+    const key = buildTaskKey(row);
+    if (duplicateKeys.has(key)) continue;
+    const existingTask = deliveryTaskByKey.get(key) || null;
+    const status = getDeliveryAutomationStatus(row);
+
+    if (existingTask) {
+      const existingTaskId = normalizeCell(existingTask.id);
+      if (existingTaskId) deliveryTaskIdsSyncedFromRows.add(existingTaskId);
+      const desiredDescription = buildDeliveryTaskDescription(row);
+      const currentDescription = normalizeMultilineTextForCompare(existingTask?.description || existingTask?.text_content || '');
+      const existingStatusValue = existingTask?.status && typeof existingTask.status === 'object'
+        ? existingTask.status.status
+        : existingTask?.status;
+      const existingStatus = normalizeClickUpStatusToken(existingStatusValue || '');
+      const desiredStatus = normalizeClickUpStatusToken(status);
+      const cleanupFields = buildDeliveryLinkCleanupCustomFields(existingTask, deliveryFieldMeta);
+      const refreshedDeliveryFields = buildDeliveryAutomationCustomFields(row, deliveryFieldMeta, {
+        includeClearFields: true, result
+      });
+      const changedDeliveryFields = refreshedDeliveryFields.filter(field => hasCustomFieldChanged(existingTask, field));
+      let descriptionUpdated = false;
+      let statusUpdated = false;
+      let fieldsUpdated = false;
+
+      try {
+        if (normalizeMultilineTextForCompare(desiredDescription) !== currentDescription) {
+          await deliveryClickup.updateTask(existingTask.id, {
+            description: desiredDescription
+          });
+          descriptionUpdated = true;
+        }
+        const statusIsAutomationManaged = !existingStatus || DELIVERY_AUTOMATION_MANAGED_STATUSES.has(existingStatus);
+        if (statusIsAutomationManaged && desiredStatus && existingStatus !== desiredStatus) {
+          await deliveryClickup.updateTaskStatus(existingTask.id, status);
+          statusUpdated = true;
+        }
+        if (cleanupFields.length > 0) {
+          await applyTaskCustomFields(deliveryClickup, existingTask.id, cleanupFields, key, result);
+          fieldsUpdated = true;
+        }
+
+        if (changedDeliveryFields.length > 0) {
+          await applyTaskCustomFields(deliveryClickup, existingTask.id, changedDeliveryFields, key, result);
+          fieldsUpdated = true;
+        }
+      } catch (error) {
+        const message = getClickUpErrorMessage(error);
+        result.errors.push(`Delivery Automation row refresh failed for ${key}: ${message}`);
+      }
+
+      if (descriptionUpdated || statusUpdated || fieldsUpdated) {
+        console.log(`[WorkOrders] Delivery Automation task synced: ${key}`);
+        result.updated += 1;
+      } else {
+        result.skippedUnchanged += 1;
+      }
+      continue;
+    }
+
+    const taskPayload = {
+      name: buildDeliveryTaskName(row),
+      description: buildDeliveryTaskDescription(row),
+      status
+    };
+    const customFields = buildDeliveryAutomationCustomFields(row, deliveryFieldMeta, {
+      result,
+      includeClearFields: false
+    });
+    const createCustomFields = buildClickUpCreateCustomFields(customFields);
+    if (createCustomFields.length > 0) {
+      taskPayload.custom_fields = createCustomFields;
+    }
+
+    try {
+      let createdTask = null;
+      try {
+        createdTask = await deliveryClickup.request(
+          'POST',
+          `/list/${encodeURIComponent(normalizedDeliveryClickupListId)}/task`,
+          {
+            data: taskPayload
+          }
+        );
+      } catch (createError) {
+        if (createCustomFields.length === 0 || Number(createError?.response?.status || 0) !== 400) {
+          throw createError;
+        }
+        const fallbackPayload = { ...taskPayload };
+        delete fallbackPayload.custom_fields;
+        createdTask = await deliveryClickup.request(
+          'POST',
+          `/list/${encodeURIComponent(normalizedDeliveryClickupListId)}/task`,
+          {
+            data: fallbackPayload
+          }
+        );
+      }
+      const createdTaskId = normalizeCell(createdTask?.id || createdTask?.task?.id);
+      if (createdTaskId) {
+        deliveryTaskIdsSyncedFromRows.add(createdTaskId);
+        await applyTaskCustomFields(deliveryClickup, createdTaskId, customFields, key, result);
+      }
+      console.log(`[WorkOrders] Delivery Automation task created: ${key} -> ${status}`);
+      result.created += 1;
+    } catch (error) {
+      const message = getClickUpErrorMessage(error);
+      result.errors.push(`Delivery Automation sync failed for ${key}: ${message}`);
+    }
+  }
+
+  for (const task of deliveryTasks) {
+    const taskId = normalizeCell(task?.id);
+    if (!taskId || deliveryTaskIdsSyncedFromRows.has(taskId) || duplicateTaskIds.has(taskId)) continue;
+
+    try {
+      const detailedTask = task;
+      const descriptionCustomFields = buildDeliveryAutomationCustomFieldsFromTaskDescription(detailedTask, deliveryFieldMeta);
+      if (descriptionCustomFields.length === 0 && normalizeCell(detailedTask?.description || detailedTask?.text_content)) {
+        console.warn(
+          `[WorkOrders] Delivery Automation description had no writable custom fields: ${
+            normalizeCell(detailedTask?.name) || taskId
+          }`
+        );
+      }
+      const changedDescriptionFields = descriptionCustomFields.filter(field => hasCustomFieldChanged(detailedTask, field));
+      if (changedDescriptionFields.length === 0) continue;
+
+      const taskKey = extractTaskKey(detailedTask) || normalizeCell(detailedTask?.name) || taskId;
+      await applyTaskCustomFields(deliveryClickup, taskId, changedDescriptionFields, taskKey, result);
+      console.log(`[WorkOrders] Delivery Automation task enriched from description: ${taskKey}`);
+      result.updated += 1;
+    } catch (error) {
+      const message = getClickUpErrorMessage(error);
+      const taskKey = extractTaskKey(task) || normalizeCell(task?.name) || taskId;
+      result.errors.push(`Delivery Automation description enrichment failed for ${taskKey}: ${message}`);
+    }
+  }
+
+  return result;
+}
+
 async function syncWorkOrdersRowsToSheet({ authClient, spreadsheetId, latestRows, sheetName = DEFAULT_WORK_ORDERS_SHEET_NAME }) {
   const sheets = await getSheetsClient(authClient);
   await ensureSheetExists(sheets, spreadsheetId, sheetName);
@@ -1319,7 +2560,7 @@ async function syncWorkOrdersRowsToSheet({ authClient, spreadsheetId, latestRows
 
   const existingMap = new Map();
   existing.rows.forEach(row => {
-    const key = buildRecordKey(row);
+    const key = buildSheetRowKey(row);
     if (!key) return;
     existingMap.set(key, row);
   });
@@ -1327,7 +2568,7 @@ async function syncWorkOrdersRowsToSheet({ authClient, spreadsheetId, latestRows
   const latestMap = new Map();
   latestRows.forEach(rawRow => {
     const row = toSheetRowObject(rawRow);
-    const key = buildRecordKey(row);
+    const key = buildSheetRowKey(row);
     if (!key) return;
     latestMap.set(key, row);
   });
@@ -1382,7 +2623,12 @@ async function runClickUpSyncFromSheet({
     tasksCreated: 0,
     tasksUpdated: 0,
     tasksCompleted: 0,
+    issueAssignments: 0,
+    deliveryTasksCreated: 0,
+    deliveryTasksUpdated: 0,
+    deliveryTasksCompleted: 0,
     quoteRowsRemovedFromSheet: 0,
+    skippedCompleteQuoteNumbers: [],
     verifiedTasks: 0,
     verifiedFields: 0,
     verifyMismatches: 0,
@@ -1404,15 +2650,31 @@ async function runClickUpSyncFromSheet({
     latestRows: sheetRows,
     summary
   });
+  const deliverySourceRows = Array.isArray(clickupResult.filteredRows) ? clickupResult.filteredRows : sheetRows;
+  const deliveryResult = await syncRowsToDeliveryAutomation({
+    clickupToken,
+    mainClickupListId: clickupListId,
+    latestRows: deliverySourceRows
+  });
 
   summary.tasksCreated = Number(clickupResult.created || 0);
   summary.tasksUpdated = Number(clickupResult.updated || 0);
   summary.tasksCompleted = Number(clickupResult.closed || 0);
+  summary.issueAssignments = Number(clickupResult.issueAssignments || 0);
+  summary.deliveryTasksCreated = Number(deliveryResult.created || 0);
+  summary.deliveryTasksUpdated = Number(deliveryResult.updated || 0);
+  summary.deliveryTasksCompleted = Number(deliveryResult.completed || 0);
   summary.quoteRowsRemovedFromSheet = Number(clickupResult.skippedCompleteQuotes || 0);
+  summary.skippedCompleteQuoteNumbers = Array.isArray(clickupResult.skippedCompleteQuoteNumbers)
+    ? [...clickupResult.skippedCompleteQuoteNumbers]
+    : [];
   summary.verifiedTasks = Number(clickupResult.verifiedTasks || 0);
   summary.verifiedFields = Number(clickupResult.verifiedFields || 0);
   summary.verifyMismatches = Number(clickupResult.verifyMismatches || 0);
   summary.verifyErrors = Number(clickupResult.verifyErrors || 0);
+  if (Array.isArray(deliveryResult.errors) && deliveryResult.errors.length > 0) {
+    summary.errors.push(...deliveryResult.errors);
+  }
 
   if (Array.isArray(clickupResult.filteredRows) && clickupResult.filteredRows.length !== sheetRows.length) {
     await syncWorkOrdersRowsToSheet({
@@ -1429,7 +2691,7 @@ async function runClickUpSyncFromSheet({
   }
 
   console.log(
-    `[WorkOrders] ClickUp sync completed: created=${summary.tasksCreated}, updated=${summary.tasksUpdated}, completed=${summary.tasksCompleted}, quoteRemoved=${summary.quoteRowsRemovedFromSheet}, verifiedTasks=${summary.verifiedTasks}, verifiedFields=${summary.verifiedFields}, verifyMismatches=${summary.verifyMismatches}, verifyErrors=${summary.verifyErrors}`
+    `[WorkOrders] ClickUp sync completed: created=${summary.tasksCreated}, updated=${summary.tasksUpdated}, completed=${summary.tasksCompleted}, issueAssignments=${summary.issueAssignments}, deliveryCreated=${summary.deliveryTasksCreated}, deliveryUpdated=${summary.deliveryTasksUpdated}, deliveryCompleted=${summary.deliveryTasksCompleted}, quoteRemoved=${summary.quoteRowsRemovedFromSheet}, verifiedTasks=${summary.verifiedTasks}, verifiedFields=${summary.verifiedFields}, verifyMismatches=${summary.verifyMismatches}, verifyErrors=${summary.verifyErrors}`
   );
   return summary;
 }
@@ -1463,6 +2725,7 @@ async function runWorkOrdersSync({
 
   const summary = {
     fetched: 0,
+    quoteRowsSuppressedBeforeSheet: 0,
     inserted: 0,
     updated: 0,
     removed: 0,
@@ -1471,6 +2734,10 @@ async function runWorkOrdersSync({
     clickupTasksCreated: 0,
     clickupTasksUpdated: 0,
     clickupTasksCompleted: 0,
+    clickupIssueAssignments: 0,
+    deliveryTasksCreated: 0,
+    deliveryTasksUpdated: 0,
+    deliveryTasksCompleted: 0,
     clickupRowsSkippedCompleteOverride: 0,
     verifiedTasks: 0,
     verifiedFields: 0,
@@ -1500,6 +2767,55 @@ async function runWorkOrdersSync({
       error: error.message
     });
     throw Object.assign(new Error(message), { summary });
+  }
+
+  const fetchedBeforeEligibilityFilter = rows.length;
+  rows = rows.filter(isEligibleWorkOrdersSourceRow);
+  const ineligibleRowsFiltered = fetchedBeforeEligibilityFilter - rows.length;
+  if (ineligibleRowsFiltered > 0) {
+    console.log(`[WorkOrders] Ineligible/closed Powerlink rows filtered before sheet sync: count=${ineligibleRowsFiltered}`);
+  }
+
+  if (normalizeCell(clickupToken) && normalizeCell(clickupListId)) {
+    try {
+      const clickup = new ClickUpService({
+        token: clickupToken,
+        listId: clickupListId
+      });
+      const clickupList = await clickup.getList();
+      const completedStatusNames = getCompletedStatusNamesFromList(clickupList);
+      const cachedCompletedQuoteNumbers = loadCompletedQuoteNumberCache();
+      const clickupQuoteState = await getQuoteCompletionStateFromClickUp(clickup, completedStatusNames);
+      const liveCompletedQuoteNumbers = clickupQuoteState?.completed instanceof Set
+        ? clickupQuoteState.completed
+        : new Set();
+      const completedQuoteNumbers = mergeCompletedQuoteNumbers(
+        cachedCompletedQuoteNumbers,
+        liveCompletedQuoteNumbers
+      );
+
+      const mergedCompletedQuoteNumbers = Array.from(completedQuoteNumbers);
+      if (mergedCompletedQuoteNumbers.length > 0 || cachedCompletedQuoteNumbers.size > 0) {
+        saveCompletedQuoteNumberCache(mergedCompletedQuoteNumbers);
+      }
+
+      if (completedQuoteNumbers.size > 0) {
+        const beforeCount = rows.length;
+        rows = rows.filter(row => {
+          if (!isQuoteRow(row)) return true;
+          const quoteNumber = normalizeCell(row['W/O or Quote Number']);
+          return !quoteNumber || !completedQuoteNumbers.has(quoteNumber);
+        });
+        summary.quoteRowsSuppressedBeforeSheet = beforeCount - rows.length;
+        if (summary.quoteRowsSuppressedBeforeSheet > 0) {
+          console.log(
+            `[WorkOrders] Completed quotes suppressed before sheet sync: count=${summary.quoteRowsSuppressedBeforeSheet}`
+          );
+        }
+      }
+    } catch (error) {
+      console.warn(`[WorkOrders] Completed quote suppression check failed: ${error?.message || error}`);
+    }
   }
 
   console.log('[WorkOrders] Image upload started');
@@ -1552,6 +2868,11 @@ async function runWorkOrdersSync({
     imagesFailed: stats.failed
   });
 
+  const sheetSyncTimestamp = formatDateInTimeZone(new Date(), WORK_ORDERS_EST_TIME_ZONE);
+  rows.forEach(row => {
+    row['Date/Time Last Synced'] = sheetSyncTimestamp;
+  });
+
   try {
     emitProgress('Google Sheet sync started', {
       stage: 'google_sheet_sync'
@@ -1596,16 +2917,34 @@ async function runWorkOrdersSync({
     summary.clickupTasksCreated = Number(clickupSummary.tasksCreated || 0);
     summary.clickupTasksUpdated = Number(clickupSummary.tasksUpdated || 0);
     summary.clickupTasksCompleted = Number(clickupSummary.tasksCompleted || 0);
+    summary.clickupIssueAssignments = Number(clickupSummary.issueAssignments || 0);
+    summary.deliveryTasksCreated = Number(clickupSummary.deliveryTasksCreated || 0);
+    summary.deliveryTasksUpdated = Number(clickupSummary.deliveryTasksUpdated || 0);
+    summary.deliveryTasksCompleted = Number(clickupSummary.deliveryTasksCompleted || 0);
     summary.clickupRowsSkippedCompleteOverride = Number(clickupSummary.quoteRowsRemovedFromSheet || 0);
     summary.verifiedTasks = Number(clickupSummary.verifiedTasks || 0);
     summary.verifiedFields = Number(clickupSummary.verifiedFields || 0);
     summary.verifyMismatches = Number(clickupSummary.verifyMismatches || 0);
     summary.verifyErrors = Number(clickupSummary.verifyErrors || 0);
+
+    if (Array.isArray(clickupSummary.skippedCompleteQuoteNumbers) && clickupSummary.skippedCompleteQuoteNumbers.length > 0) {
+      const cache = loadCompletedQuoteNumberCache();
+      const merged = mergeCompletedQuoteNumbers(cache, clickupSummary.skippedCompleteQuoteNumbers);
+      saveCompletedQuoteNumberCache(Array.from(merged));
+      console.log(
+        `[WorkOrders] Cached completed quote numbers updated from ClickUp sync: count=${clickupSummary.skippedCompleteQuoteNumbers.length}`
+      );
+    }
+
     emitProgress('ClickUp sync completed', {
       stage: 'clickup_sync',
       tasksCreated: summary.clickupTasksCreated,
       tasksUpdated: summary.clickupTasksUpdated,
       tasksCompleted: summary.clickupTasksCompleted,
+      issueAssignments: summary.clickupIssueAssignments,
+      deliveryTasksCreated: summary.deliveryTasksCreated,
+      deliveryTasksUpdated: summary.deliveryTasksUpdated,
+      deliveryTasksCompleted: summary.deliveryTasksCompleted,
       verifiedFields: summary.verifiedFields,
       verifyMismatches: summary.verifyMismatches,
       verifyErrors: summary.verifyErrors
@@ -1619,7 +2958,7 @@ async function runWorkOrdersSync({
       });
     }
   } catch (error) {
-    const message = `ClickUp sync failed: ${error.message}`;
+    const message = `ClickUp sync failed: ${getClickUpErrorMessage(error)}`;
     console.error(`[WorkOrders] ${message}`);
     summary.errors.push(message);
     emitProgress('ClickUp sync failed', {
@@ -1636,8 +2975,11 @@ module.exports = {
   WORK_ORDERS_HEADERS,
   DEFAULT_WORK_ORDERS_SHEET_NAME,
   buildRecordKey,
+  buildPriorityAlert,
+  resolveLocationAssigneeLabel,
   readWorkOrdersRowsFromSheet,
   runClickUpSyncFromSheet,
+  syncRowsToDeliveryAutomation,
   syncWorkOrdersRowsToSheet,
   runWorkOrdersSync
 };

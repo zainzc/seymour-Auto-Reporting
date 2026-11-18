@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1.0">
+  <title>Title Optimization Overview</title>
+  <link rel="stylesheet" href="overview.css">
+</head>
+<body>
+<main class="workspace-shell">
+  <nav class="workspace-navigation" aria-label="Application workspaces">
+    <button class="back-link" data-navigate="../milestone1/index.html">&larr; Back to Milestone 1</button>
+    <div class="workspace-links"><button data-navigate="../milestone1/powerlink-sheets.html">Inventory Sync Workspace</button><button data-navigate="../milestone1/phase2-master-parts.html">Master Parts Sync Workspace</button><button class="active">Title Optimization Workspace</button><button data-navigate="../milestone1/phase5-batch-approval.html">Phase 5 Batch Approval</button></div>
+  </nav>
+  <header class="hero overview-hero">
+    <div class="hero-copy"><span class="eyebrow">Title Optimization</span><h1>Title Optimization Workspace</h1><p>Configure and review the rules used to prepare accurate, buyer-friendly eBay listing titles.</p></div>
+    <section class="workspace-status" aria-labelledby="workspace-status-heading">
+      <div><span id="workspace-status-heading" class="status-heading"><span class="status-dot" aria-hidden="true"></span>Workspace Status</span><strong id="workspace-health">Loading&hellip;</strong></div>
+      <div><span>Configuration Version</span><strong id="configuration-version">Not available</strong></div>
+      <div><span>Last Updated</span><strong id="last-updated">Not available</strong></div>
+    </section>
+  </header>
+  <nav class="tab-navigation" aria-label="Title Optimization sections"><button class="active" aria-current="page">Overview</button><button data-navigate="source-fields.html">Source Fields</button><button data-navigate="source-priority.html">Source Priority</button><button data-navigate="terminology-rules.html">Terminology Rules</button><button data-navigate="synonyms.html">Synonyms</button><button data-navigate="prefix-rules.html">Prefix Rules</button><button data-navigate="restricted-terms.html">Restricted Terms</button><button data-navigate="category-rules.html">Category Rules</button><button data-navigate="title-structure.html">Title Structure</button><button data-navigate="flag-reasons.html">Flag Reasons</button><button data-navigate="system-rules.html">System Rules</button></nav>
+
+  <div id="message" class="notice error" role="alert" hidden></div>
+  <section class="command-status" aria-label="Configuration status">
+    <div><span>Active Configuration Items</span><strong id="active-configuration-items">&mdash;</strong></div>
+    <div><span>Configured Tabs</span><strong id="configured-tabs">&mdash;</strong></div>
+    <div><span>Configuration Warnings</span><strong id="configuration-warnings">&mdash;</strong></div>
+    <div><span>System Rules</span><strong id="system-rule-count">&mdash;</strong></div>
+    <div><span>Generation Runtime</span><strong>Config-driven</strong></div>
+  </section>
+
+  <div class="command-grid">
+    <section class="source-card coverage-panel">
+      <div class="panel-heading"><div><h2>Configuration Coverage</h2><p>Availability and activity across every Title Optimization rule set.</p></div></div>
+      <div class="table-scroll"><table class="coverage-table"><thead><tr><th>Section</th><th>Availability</th><th>Active</th><th>Warnings</th><th>Action</th></tr></thead><tbody id="coverage-rows"></tbody></table></div>
+    </section>
+  </div>
+
+  <section class="source-card core-protections">
+    <div class="panel-heading"><div><h2>Core Protections</h2><p>System safeguards applied to generated listing titles.</p></div><button class="open-button" data-navigate="system-rules.html">Open System Rules</button></div>
+    <div class="protection-grid">
+      <div><span>Maximum Title Length</span><strong id="maximum-title-length">&mdash;</strong></div>
+      <div><span>SKU Requirement</span><strong id="sku-requirement">&mdash;</strong></div>
+      <div><span>Manual Override Protection</span><strong id="manual-override-protection">&mdash;</strong></div>
+      <div><span>Synonym Enrichment</span><strong id="synonym-enrichment">&mdash;</strong></div>
+    </div>
+    <ul id="safety-highlights" class="safety-highlights"></ul>
+  </section>
+
+  <section class="source-card phase74-runner">
+    <div class="panel-heading"><div><h2>Title Optimization Playground</h2><p>Run the active title and description configuration against selected listings.</p><p class="live-write-notice"><strong>Live write:</strong> Generated titles will be saved to the Airtable <strong>Item Title</strong> field.</p></div><span id="phase74-status" class="run-status">Idle</span></div>
+    <div class="runner-controls">
+      <label>Listings Table Name<input id="phase74-listings-table" type="text" autocomplete="off"></label>
+      <label>Max Listings (Testing)<input id="phase74-max-listings" type="number" min="0" step="1"></label>
+      <label class="ipn-control">Test IPNs (optional)<textarea id="phase74-test-ipns" rows="3" placeholder="One or more IPNs, separated by commas or new lines"></textarea></label>
+    </div>
+    <div class="runner-footer">
+      <div class="progress-wrap"><progress id="phase74-progress" max="100" value="0"></progress><span id="phase74-progress-text">Ready</span></div>
+      <button id="run-phase74" class="button primary" type="button">Run Playground</button>
+    </div>
+    <div id="phase74-summary" class="run-summary" hidden></div>
+  </section>
+
+  <section class="focused-previews" aria-label="Key configuration previews">
+    <article class="source-card preview-panel"><div class="panel-heading"><div><h2>Source Fields</h2><p>Inputs available to title generation.</p></div><button class="open-button" data-navigate="source-fields.html">Open</button></div><div id="source-fields-preview" class="preview-table"></div></article>
+    <article class="source-card preview-panel"><div class="panel-heading"><div><h2>Source Priority</h2><p>Authority order for competing evidence.</p></div><button class="open-button" data-navigate="source-priority.html">Open</button></div><div id="source-priority-preview" class="preview-table"></div></article>
+    <article class="source-card preview-panel"><div class="panel-heading"><div><h2>Terminology Rules</h2><p>Approved normalization behavior.</p></div><button class="open-button" data-navigate="terminology-rules.html">Open</button></div><div id="terminology-preview" class="preview-table"></div></article>
+  </section>
+</main>
+<script src="overview.js"></script>
+</body>
+</html>

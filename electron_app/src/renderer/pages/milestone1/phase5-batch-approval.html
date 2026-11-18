@@ -28,7 +28,7 @@
       font-family: "Trebuchet MS", "Gill Sans", "Segoe UI", sans-serif;
     }
     .page {
-      width: min(1080px, calc(100vw - 32px));
+      width: min(1280px, calc(100vw - 32px));
       max-width: none;
       margin: 0 auto;
       padding: 22px 16px 28px;
@@ -156,6 +156,68 @@
     .metric .label { font-size: 12px; color: var(--muted); }
     .metric .value { font-size: 24px; font-weight: 800; margin-top: 4px; }
 
+    .publish-controls {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(180px, 1fr)) auto auto auto;
+      gap: 10px;
+      align-items: end;
+    }
+    .field-label {
+      display: grid;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--muted);
+    }
+    .field-label select {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 10px;
+      font: inherit;
+      color: var(--text);
+      background: #fff;
+    }
+    .field-label input {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 9px 10px;
+      font: inherit;
+      color: var(--text);
+      background: #fff;
+    }
+    .automation-grid {
+      display: grid;
+      gap: 10px;
+    }
+    .automation-settings {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(180px, 1fr)) auto;
+      gap: 10px;
+      align-items: end;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      background: #fff;
+    }
+    .automation-row {
+      display: grid;
+      grid-template-columns: minmax(220px, 1fr) 160px auto auto auto;
+      gap: 10px;
+      align-items: end;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 12px;
+      background: #f8fbff;
+    }
+    .automation-title {
+      font-weight: 800;
+      margin-bottom: 4px;
+    }
+    .automation-status {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
     .table-wrap {
       border: 1px solid var(--border);
       border-radius: 12px;
@@ -216,6 +278,37 @@
       border-radius: 8px;
     }
 
+    .logs-toolbar {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+    .logs {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: #f8fbff;
+      max-height: 280px;
+      overflow: auto;
+      padding: 8px;
+    }
+    .log-entry {
+      border-bottom: 1px solid #e3ebf5;
+      padding: 8px 6px;
+      font-size: 12px;
+      color: #29435f;
+      line-height: 1.45;
+    }
+    .log-entry:last-child { border-bottom: none; }
+    .log-entry.error { color: var(--danger); }
+    .log-entry.success { color: var(--success); }
+    .log-time {
+      color: var(--muted);
+      font-weight: 700;
+      margin-right: 6px;
+    }
+
     .drawer-backdrop {
       position: fixed;
       inset: 0;
@@ -256,6 +349,9 @@
 
     @media (max-width: 980px) {
       .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .publish-controls { grid-template-columns: 1fr; }
+      .automation-settings { grid-template-columns: 1fr; }
+      .automation-row { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -266,6 +362,7 @@
       <div class="workspace-nav">
         <button class="btn" onclick="goToPowerlinkSheets()">Inventory Sync Workspace</button>
         <button class="btn" onclick="goToMasterParts()">Master Parts Sync Workspace</button>
+        <button class="btn" onclick="navigateWorkspace('../title-optimization/source-fields.html')">Title Optimization Workspace</button>
         <button class="btn primary">Phase 5 - Batch Approval</button>
         <button class="btn primary" id="refresh-btn" onclick="refreshAll()">Refresh</button>
       </div>
@@ -308,7 +405,93 @@
           </tbody>
         </table>
       </div>
-      <div class="hint" style="margin-top:8px;">Approved action is blocked when blocked/exception counts are greater than zero.</div>
+      <div class="hint" style="margin-top:8px;">Approved batches may include problem items. Publishing will process only eligible items and leave blocked/exception items behind.</div>
+    </section>
+
+    <section class="card">
+      <h3 style="margin:0 0 10px;">eBay Listings Automation</h3>
+      <div class="automation-grid">
+        <div class="automation-settings">
+          <label class="field-label">
+            Listings Fetch Limit
+            <input id="ebay-listings-fetch-limit" type="number" min="1" max="5000" step="1" value="200">
+          </label>
+          <label class="field-label">
+            Listings Fetch Mode
+            <select id="ebay-listings-fetch-paging-mode">
+              <option value="first_page" selected>Start from first page</option>
+              <option value="continue_from_last_page">Continue from last page</option>
+            </select>
+          </label>
+          <button class="btn primary" id="ebay-listings-save-settings-btn" onclick="saveEbayListingAutomationSettings()">Save Settings</button>
+        </div>
+        <div class="automation-row">
+          <div>
+            <div class="automation-title">Production to Sandbox</div>
+            <div class="automation-status" id="ebay-prod-sandbox-status">Idle</div>
+          </div>
+          <label class="field-label">
+            Daily Time
+            <input id="ebay-prod-sandbox-time" type="time" value="01:00">
+          </label>
+          <button class="btn primary" id="ebay-prod-sandbox-start-btn" onclick="startEbayListingSchedule('production_to_sandbox')">Start</button>
+          <button class="btn" id="ebay-prod-sandbox-stop-btn" onclick="stopEbayListingSchedule('production_to_sandbox')">Stop</button>
+          <button class="btn" id="ebay-prod-sandbox-run-btn" onclick="runEbayListingScheduleNow('production_to_sandbox')">Run Now</button>
+        </div>
+        <div class="automation-row">
+          <div>
+            <div class="automation-title">Sandbox to Airtable</div>
+            <div class="automation-status" id="ebay-sandbox-airtable-status">Idle</div>
+          </div>
+          <label class="field-label">
+            Daily Time
+            <input id="ebay-sandbox-airtable-time" type="time" value="03:00">
+          </label>
+          <button class="btn primary" id="ebay-sandbox-airtable-start-btn" onclick="startEbayListingSchedule('sandbox_to_airtable')">Start</button>
+          <button class="btn" id="ebay-sandbox-airtable-stop-btn" onclick="stopEbayListingSchedule('sandbox_to_airtable')">Stop</button>
+          <button class="btn" id="ebay-sandbox-airtable-run-btn" onclick="runEbayListingScheduleNow('sandbox_to_airtable')">Run Now</button>
+        </div>
+      </div>
+      <div class="hint" style="margin-top:8px;">
+        Scheduled runs are write runs. Production mirrors active listings into eBay sandbox; sandbox imports listings into the Airtable listings table.
+      </div>
+    </section>
+
+    <section class="card">
+      <h3 style="margin:0 0 10px;">Publish Approved Items</h3>
+      <div class="publish-controls">
+        <label class="field-label">
+          Publishing Mode
+          <select id="publish-mode-select">
+            <option value="manual">Manual</option>
+            <option value="scheduled">Scheduled</option>
+          </select>
+        </label>
+        <label class="field-label">
+          eBay Environment
+          <select id="publish-env-select">
+            <option value="sandbox">Sandbox</option>
+            <option value="production">Production</option>
+          </select>
+        </label>
+        <button class="btn primary" id="publish-run-btn" onclick="runSelectedPublishMode()">Run Publish</button>
+        <button class="btn" id="publish-start-schedule-btn" onclick="startScheduledPublish()">Start Scheduled</button>
+        <button class="btn" id="publish-stop-schedule-btn" onclick="stopScheduledPublish()">Stop Scheduled</button>
+      </div>
+      <div class="hint" style="margin-top:8px;">
+        Successful item publishes are logged to Google Sheets and removed from listing batches. Failed, blocked, or log-pending items remain in their batch.
+      </div>
+    </section>
+
+    <section class="card">
+      <h3 style="margin:0 0 10px;">Activity Log</h3>
+      <div class="logs-toolbar">
+        <button class="btn small" id="toggle-phase5-logs-btn" onclick="togglePhase5Logs()">Collapse Logs</button>
+        <button class="btn small" onclick="clearPhase5Logs()">Clear Logs</button>
+      </div>
+      <div class="logs" id="phase5-log-list" aria-live="polite">
+        <div class="log-entry">No Phase 5 activity yet.</div>
+      </div>
     </section>
   </div>
 
@@ -336,8 +519,8 @@
                 <th>Description</th>
                 <th>eBay Category ID</th>
                 <th>Eligibility Computed</th>
-                <th>Has Exception</th>
-                <th>Master Part Record</th>
+                <th>Eligibility Reason</th>
+                <th>Airtable Row</th>
               </tr>
             </thead>
             <tbody id="listing-table-body">
@@ -360,8 +543,26 @@
     let isRefreshing = false;
     let activeDetailLoadToken = 0;
     let lastRefreshClickAt = 0;
+    let phase5LogsCollapsed = false;
+    let phase5LogEntries = [];
     const SUMMARY_CACHE_MS = 30000;
     const REFRESH_DEBOUNCE_MS = 1000;
+    const EBAY_LISTING_SCHEDULE_UI = {
+      production_to_sandbox: {
+        label: 'Production to Sandbox',
+        timeId: 'ebay-prod-sandbox-time',
+        timeConfigKey: 'ebayListingsProductionToSandboxTime',
+        statusId: 'ebay-prod-sandbox-status',
+        buttonIds: ['ebay-prod-sandbox-start-btn', 'ebay-prod-sandbox-stop-btn', 'ebay-prod-sandbox-run-btn']
+      },
+      sandbox_to_airtable: {
+        label: 'Sandbox to Airtable',
+        timeId: 'ebay-sandbox-airtable-time',
+        timeConfigKey: 'ebayListingsSandboxToAirtableTime',
+        statusId: 'ebay-sandbox-airtable-status',
+        buttonIds: ['ebay-sandbox-airtable-start-btn', 'ebay-sandbox-airtable-stop-btn', 'ebay-sandbox-airtable-run-btn']
+      }
+    };
 
     function navigateWorkspace(target) {
       const next = String(target || '').trim();
@@ -422,10 +623,109 @@
       return `<span class="badge ${badgeClass(text)}">${esc(text || 'Pending')}</span>`;
     }
 
-    function computeApprovalDisableReason(batch) {
+    async function openExternalUrl(url) {
+      const target = String(url || '').trim();
+      if (!target) return;
+      if (window.phase5API && typeof window.phase5API.openExternal === 'function') {
+        await window.phase5API.openExternal(target);
+        return;
+      }
+      window.open(target, '_blank', 'noopener,noreferrer');
+    }
+
+    function renderPhase5Logs() {
+      const list = document.getElementById('phase5-log-list');
+      if (!list) return;
+      list.style.display = phase5LogsCollapsed ? 'none' : 'block';
+      if (phase5LogEntries.length === 0) {
+        list.innerHTML = '<div class="log-entry">No Phase 5 activity yet.</div>';
+        return;
+      }
+      list.innerHTML = phase5LogEntries.map(entry => {
+        const typeClass = entry.type === 'error' ? 'error' : entry.type === 'success' ? 'success' : '';
+        return `
+          <div class="log-entry ${typeClass}">
+            <span class="log-time">${esc(entry.time)}</span>
+            ${esc(entry.message)}
+          </div>
+        `;
+      }).join('');
+    }
+
+    function normalizePhase5LogEntry(entry) {
+      const at = entry?.at || '';
+      return {
+        time: String(entry?.time || (at ? new Date(at).toLocaleTimeString() : new Date().toLocaleTimeString())),
+        message: String(entry?.message || entry?.text || '').trim() || 'Phase 5 update',
+        type: entry?.type === 'error' || entry?.level === 'error'
+          ? 'error'
+          : entry?.type === 'success' || entry?.level === 'success'
+            ? 'success'
+            : '',
+        at,
+        source: String(entry?.source || '').trim()
+      };
+    }
+
+    async function loadPhase5Logs() {
+      if (!window.phase5API || typeof window.phase5API.getActivityLogs !== 'function') return;
+      try {
+        const logs = await window.phase5API.getActivityLogs();
+        phase5LogEntries = Array.isArray(logs)
+          ? logs.map(normalizePhase5LogEntry).filter(entry => entry.message)
+          : [];
+        renderPhase5Logs();
+      } catch (error) {
+        phase5LogEntries = [];
+        renderPhase5Logs();
+      }
+    }
+
+    function appendPhase5Log(message, type = '', options = {}) {
+      const shouldPersist = options.persist !== false;
+      const entry = {
+        time: new Date().toLocaleTimeString(),
+        message: String(message || '').trim() || 'Phase 5 update',
+        type
+      };
+      phase5LogEntries.unshift(entry);
+      if (phase5LogEntries.length > 200) {
+        phase5LogEntries = phase5LogEntries.slice(0, 200);
+      }
+      renderPhase5Logs();
+      if (shouldPersist && window.phase5API && typeof window.phase5API.appendActivityLog === 'function') {
+        window.phase5API.appendActivityLog({
+          message: entry.message,
+          type: entry.type,
+          source: 'phase5_ui'
+        }).catch(() => {});
+      }
+    }
+
+    async function clearPhase5Logs() {
+      phase5LogEntries = [];
+      renderPhase5Logs();
+      if (window.phase5API && typeof window.phase5API.clearActivityLogs === 'function') {
+        try {
+          await window.phase5API.clearActivityLogs();
+        } catch (_) {}
+      }
+    }
+
+    function togglePhase5Logs() {
+      phase5LogsCollapsed = !phase5LogsCollapsed;
+      const btn = document.getElementById('toggle-phase5-logs-btn');
+      if (btn) btn.textContent = phase5LogsCollapsed ? 'Expand Logs' : 'Collapse Logs';
+      renderPhase5Logs();
+    }
+
+    function computeApprovalWarning(batch) {
       if (!batch) return '';
-      if (asNum(batch.blockedItemsCount) > 0) return 'Cannot approve: blocked items are present.';
-      if (asNum(batch.exceptionItemsCount) > 0) return 'Cannot approve: exception items are present.';
+      const blocked = asNum(batch.blockedItemsCount);
+      const exceptions = asNum(batch.exceptionItemsCount);
+      if (blocked > 0 || exceptions > 0) {
+        return `Warning: ${blocked} blocked and ${exceptions} exception item(s) will remain in the batch.`;
+      }
       return '';
     }
 
@@ -448,6 +748,358 @@
       };
     }
 
+    function getPublishSelections() {
+      const mode = document.getElementById('publish-mode-select')?.value === 'scheduled' ? 'scheduled' : 'manual';
+      const env = document.getElementById('publish-env-select')?.value === 'production' ? 'production' : 'sandbox';
+      return { mode, env };
+    }
+
+    function buildPublishOptions() {
+      const selections = getPublishSelections();
+      return {
+        ...appConfig,
+        phase5Mode: selections.mode === 'scheduled' ? 'B' : 'A',
+        phase5EbayEnvironment: selections.env
+      };
+    }
+
+    function confirmProductionPublish(env) {
+      if (env !== 'production') return true;
+      return confirm('You selected Production. This can publish live eBay listings. Continue?');
+    }
+
+    function setPublishingBusy(isBusy) {
+      ['publish-run-btn', 'publish-start-schedule-btn', 'publish-stop-schedule-btn', 'publish-mode-select', 'publish-env-select']
+        .forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.disabled = Boolean(isBusy);
+        });
+    }
+
+    function summarizePublishResult(summary) {
+      if (!summary) return 'No summary returned.';
+      return [
+        `success=${asNum(summary.publishedSuccess)}`,
+        `failed=${asNum(summary.publishedFailed)}`,
+        `logged=${asNum(summary.loggedToSheets)}`,
+        `removed=${asNum(summary.removedFromQueue)}`,
+        `batchesDeleted=${asNum(summary.batchesDeleted)}`,
+        `batchesRetained=${asNum(summary.batchesRetainedWithRemainingItems)}`
+      ].join(', ');
+    }
+
+    function summarizeEbayListingsResult(summary) {
+      if (!summary) return 'No summary returned.';
+      return [
+        `env=${summary.environment || ''}`,
+        `items=${asNum(summary.inventoryItemsFetched)}`,
+        `written=${asNum(summary.recordsWritten)}`,
+        `planned=${asNum(summary.recordsPlanned)}`,
+        `mirrored=${asNum(summary.sandboxCreated || summary.sandboxItemsCreated)}`,
+        `ended=${asNum(summary.missingListingsMarkedEnded)}`,
+        `failed=${asNum(summary.failedGetItemCount)}`
+      ].join(', ');
+    }
+
+    function getLocalTimezone() {
+      try {
+        return Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      } catch (_) {
+        return '';
+      }
+    }
+
+    function setEbayListingSettingsBusy(isBusy) {
+      ['ebay-listings-save-settings-btn', 'ebay-listings-fetch-limit', 'ebay-listings-fetch-paging-mode']
+        .forEach(id => {
+          const el = document.getElementById(id);
+          if (el) el.disabled = Boolean(isBusy);
+        });
+    }
+
+    function setEbayListingScheduleBusy(key, isBusy) {
+      const ui = EBAY_LISTING_SCHEDULE_UI[key];
+      if (!ui) return;
+      ui.buttonIds.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = Boolean(isBusy);
+      });
+      const timeEl = document.getElementById(ui.timeId);
+      if (timeEl) timeEl.disabled = Boolean(isBusy);
+    }
+
+    function setEbayAutomationBusy(isBusy) {
+      Object.keys(EBAY_LISTING_SCHEDULE_UI).forEach(key => {
+        setEbayListingScheduleBusy(key, isBusy);
+      });
+      setPublishingBusy(isBusy);
+    }
+
+    function renderEbayListingScheduleStatus(statuses = {}) {
+      Object.entries(EBAY_LISTING_SCHEDULE_UI).forEach(([key, ui]) => {
+        const status = statuses?.[key] || {};
+        const el = document.getElementById(ui.statusId);
+        if (!el) return;
+        const activeText = status.active ? 'Active' : 'Stopped';
+        const runningText = status.running ? ' | Running now' : '';
+        const lastText = status.lastRunAt ? ` | Last run ${new Date(status.lastRunAt).toLocaleString()}` : '';
+        el.textContent = `${activeText}${runningText}${lastText}`;
+      });
+    }
+
+    async function refreshEbayListingScheduleStatus() {
+      if (!window.ebaySandboxImportAPI || typeof window.ebaySandboxImportAPI.getScheduleStatus !== 'function') return;
+      const result = await window.ebaySandboxImportAPI.getScheduleStatus();
+      if (result?.success) renderEbayListingScheduleStatus(result.statuses || {});
+    }
+
+    function readEbayListingAutomationSettings() {
+      const prodTime = document.getElementById('ebay-prod-sandbox-time')?.value || '01:00';
+      const sandboxTime = document.getElementById('ebay-sandbox-airtable-time')?.value || '03:00';
+      if (!prodTime) throw new Error('Select a daily time for Production to Sandbox.');
+      if (!sandboxTime) throw new Error('Select a daily time for Sandbox to Airtable.');
+
+      const rawFetchLimit = Number(document.getElementById('ebay-listings-fetch-limit')?.value || appConfig?.ebaySandboxFetchLimit || 200);
+      const fetchLimit = Math.max(1, Math.min(Number.isFinite(rawFetchLimit) ? Math.floor(rawFetchLimit) : 200, 5000));
+      const rawFetchPagingMode = document.getElementById('ebay-listings-fetch-paging-mode')?.value || appConfig?.ebaySandboxFetchPagingMode || 'first_page';
+      const fetchPagingMode = rawFetchPagingMode === 'continue_from_last_page' ? 'continue_from_last_page' : 'first_page';
+
+      const fetchLimitEl = document.getElementById('ebay-listings-fetch-limit');
+      if (fetchLimitEl) fetchLimitEl.value = String(fetchLimit);
+      const fetchModeEl = document.getElementById('ebay-listings-fetch-paging-mode');
+      if (fetchModeEl) fetchModeEl.value = fetchPagingMode;
+
+      return {
+        ebayListingsProductionToSandboxTime: prodTime,
+        ebayListingsSandboxToAirtableTime: sandboxTime,
+        ebayListingsScheduleTimezone: getLocalTimezone(),
+        ebaySandboxFetchLimit: fetchLimit,
+        ebaySandboxFetchPagingMode: fetchPagingMode
+      };
+    }
+
+    function mergeEbayListingAutomationSettings(settings) {
+      appConfig = {
+        ...(appConfig || {}),
+        ...settings,
+        ebayListingsAutomation: {
+          ...(appConfig?.ebayListingsAutomation || {}),
+          productionToSandboxTime: settings.ebayListingsProductionToSandboxTime,
+          sandboxToAirtableTime: settings.ebayListingsSandboxToAirtableTime,
+          timezone: settings.ebayListingsScheduleTimezone
+        }
+      };
+      return appConfig;
+    }
+
+    async function saveEbayListingAutomationSettings({ silent = false } = {}) {
+      try {
+        setEbayListingSettingsBusy(true);
+        await ensureConfigLoaded();
+        if (!window.phase2API || typeof window.phase2API.saveConfig !== 'function') {
+          throw new Error('Config save API is unavailable.');
+        }
+        const settings = readEbayListingAutomationSettings();
+        const nextConfig = mergeEbayListingAutomationSettings(settings);
+        const result = await window.phase2API.saveConfig(nextConfig);
+        if (!result?.success) throw new Error(result?.message || 'Failed to save eBay listings automation settings.');
+        const restartedLabels = [];
+        if (
+          window.ebaySandboxImportAPI &&
+          typeof window.ebaySandboxImportAPI.getScheduleStatus === 'function' &&
+          typeof window.ebaySandboxImportAPI.startSchedule === 'function'
+        ) {
+          const statusResult = await window.ebaySandboxImportAPI.getScheduleStatus();
+          const statuses = statusResult?.success ? statusResult.statuses || {} : {};
+          for (const [key, ui] of Object.entries(EBAY_LISTING_SCHEDULE_UI)) {
+            if (!statuses?.[key]?.active) continue;
+            const restartResult = await window.ebaySandboxImportAPI.startSchedule(buildEbayListingScheduleOptions(key));
+            if (!restartResult?.success) {
+              throw new Error(restartResult?.message || `Failed to update active schedule: ${ui.label}.`);
+            }
+            restartedLabels.push(ui.label);
+          }
+          if (restartedLabels.length > 0) await refreshEbayListingScheduleStatus();
+        }
+        if (!silent) {
+          const suffix = restartedLabels.length > 0 ? ` Updated active schedules: ${restartedLabels.join(', ')}.` : '';
+          appendPhase5Log(`eBay listings automation settings saved.${suffix}`, 'success');
+          setStatus(`eBay listings automation settings saved.${suffix}`, 'success');
+        }
+        return nextConfig;
+      } catch (error) {
+        if (!silent) {
+          appendPhase5Log(`Failed to save eBay listings automation settings: ${error.message}`, 'error');
+          setStatus(`Failed to save eBay listings automation settings: ${error.message}`, 'error');
+        }
+        if (silent) throw error;
+        return null;
+      } finally {
+        setEbayListingSettingsBusy(false);
+      }
+    }
+
+    function buildEbayListingScheduleOptions(key) {
+      const ui = EBAY_LISTING_SCHEDULE_UI[key];
+      if (!ui) throw new Error('Unknown eBay listings automation.');
+      const settings = readEbayListingAutomationSettings();
+      mergeEbayListingAutomationSettings(settings);
+      const time = settings[ui.timeConfigKey] || '';
+      if (!time) throw new Error(`Select a daily time for ${ui.label}.`);
+      return {
+        ...appConfig,
+        ...settings,
+        key,
+        time,
+        timezone: settings.ebayListingsScheduleTimezone,
+        dryRun: false,
+        ebaySandboxDryRun: false,
+        ebaySandboxFetchLimit: settings.ebaySandboxFetchLimit,
+        ebaySandboxFetchPagingMode: settings.ebaySandboxFetchPagingMode
+      };
+    }
+
+    async function startEbayListingSchedule(key) {
+      const ui = EBAY_LISTING_SCHEDULE_UI[key];
+      try {
+        setEbayListingScheduleBusy(key, true);
+        await ensureConfigLoaded();
+        if (!window.ebaySandboxImportAPI || typeof window.ebaySandboxImportAPI.startSchedule !== 'function') {
+          throw new Error('eBay listings schedule API is unavailable.');
+        }
+        const options = buildEbayListingScheduleOptions(key);
+        appendPhase5Log(`Starting eBay listings schedule: ${ui.label} at ${options.time}`);
+        const result = await window.ebaySandboxImportAPI.startSchedule(options);
+        if (!result?.success) throw new Error(result?.message || 'Failed to start eBay listings schedule.');
+        appendPhase5Log(`eBay listings schedule started: ${ui.label}`, 'success');
+        setStatus(`eBay listings schedule started: ${ui.label}`, 'success');
+        await refreshEbayListingScheduleStatus();
+      } catch (error) {
+        appendPhase5Log(`Failed to start eBay listings schedule: ${error.message}`, 'error');
+        setStatus(`Failed to start eBay listings schedule: ${error.message}`, 'error');
+      } finally {
+        setEbayListingScheduleBusy(key, false);
+      }
+    }
+
+    async function stopEbayListingSchedule(key) {
+      const ui = EBAY_LISTING_SCHEDULE_UI[key];
+      try {
+        setEbayListingScheduleBusy(key, true);
+        if (!window.ebaySandboxImportAPI || typeof window.ebaySandboxImportAPI.stopSchedule !== 'function') {
+          throw new Error('eBay listings schedule API is unavailable.');
+        }
+        appendPhase5Log(`Stopping eBay listings schedule: ${ui.label}`);
+        const result = await window.ebaySandboxImportAPI.stopSchedule({ key });
+        if (!result?.success) throw new Error(result?.message || 'Failed to stop eBay listings schedule.');
+        appendPhase5Log(`eBay listings schedule stopped: ${ui.label}`, 'success');
+        setStatus(`eBay listings schedule stopped: ${ui.label}`, 'success');
+        await refreshEbayListingScheduleStatus();
+      } catch (error) {
+        appendPhase5Log(`Failed to stop eBay listings schedule: ${error.message}`, 'error');
+        setStatus(`Failed to stop eBay listings schedule: ${error.message}`, 'error');
+      } finally {
+        setEbayListingScheduleBusy(key, false);
+      }
+    }
+
+    async function runEbayListingScheduleNow(key) {
+      const ui = EBAY_LISTING_SCHEDULE_UI[key];
+      try {
+        setEbayAutomationBusy(true);
+        await ensureConfigLoaded();
+        if (!window.ebaySandboxImportAPI || typeof window.ebaySandboxImportAPI.runScheduleNow !== 'function') {
+          throw new Error('eBay listings schedule API is unavailable.');
+        }
+        appendPhase5Log(`Running eBay listings automation now: ${ui.label}`);
+        setStatus(`Running eBay listings automation now: ${ui.label}...`, '');
+        const result = await window.ebaySandboxImportAPI.runScheduleNow(buildEbayListingScheduleOptions(key));
+        if (!result?.success) throw new Error(result?.message || 'eBay listings automation failed.');
+        appendPhase5Log(`eBay listings automation completed: ${summarizeEbayListingsResult(result.summary || {})}`, 'success');
+        setStatus(`eBay listings automation completed: ${ui.label}`, 'success');
+        await refreshEbayListingScheduleStatus();
+      } catch (error) {
+        appendPhase5Log(`eBay listings automation failed: ${error.message}`, 'error');
+        setStatus(`eBay listings automation failed: ${error.message}`, 'error');
+      } finally {
+        setEbayAutomationBusy(false);
+      }
+    }
+
+    async function ensureConfigLoaded() {
+      if (!appConfig) {
+        await loadConfig();
+      }
+      return appConfig;
+    }
+
+    async function runSelectedPublishMode() {
+      try {
+        setEbayAutomationBusy(true);
+        await ensureConfigLoaded();
+        const selections = getPublishSelections();
+        if (!confirmProductionPublish(selections.env)) return;
+        appendPhase5Log(`Run publish clicked. mode=${selections.mode}, environment=${selections.env}`);
+        setStatus(`Running ${selections.mode} publish to ${selections.env}...`, '');
+        const options = buildPublishOptions();
+        const result = selections.mode === 'scheduled'
+          ? await window.phase5API.runAutoPushNow(options)
+          : await window.phase5API.publishApproved(options);
+        if (!result?.success) throw new Error(result?.message || 'Publish failed.');
+        const summary = result.summary || result.result?.summary || {};
+        appendPhase5Log(`Publish completed: ${summarizePublishResult(summary)}`, 'success');
+        setStatus(`Publish completed: ${summarizePublishResult(summary)}`, 'success');
+        cachedSummaryRows = [];
+        lastSummaryFetchedAt = 0;
+        await refreshAll({ force: true });
+      } catch (error) {
+        appendPhase5Log(`Publish failed: ${error.message}`, 'error');
+        setStatus(`Publish failed: ${error.message}`, 'error');
+      } finally {
+        setEbayAutomationBusy(false);
+      }
+    }
+
+    async function startScheduledPublish() {
+      try {
+        setPublishingBusy(true);
+        await ensureConfigLoaded();
+        const options = {
+          ...buildPublishOptions(),
+          phase5Mode: 'B'
+        };
+        if (!confirmProductionPublish(options.phase5EbayEnvironment)) return;
+        appendPhase5Log(`Start scheduled publish clicked. environment=${options.phase5EbayEnvironment}`);
+        setStatus(`Starting scheduled publish to ${options.phase5EbayEnvironment}...`, '');
+        const result = await window.phase5API.startAutoPush(options);
+        if (!result?.success) throw new Error(result?.message || 'Failed to start scheduled publish.');
+        appendPhase5Log('Scheduled publish started.', 'success');
+        setStatus('Scheduled publish started.', 'success');
+      } catch (error) {
+        appendPhase5Log(`Failed to start scheduled publish: ${error.message}`, 'error');
+        setStatus(`Failed to start scheduled publish: ${error.message}`, 'error');
+      } finally {
+        setPublishingBusy(false);
+      }
+    }
+
+    async function stopScheduledPublish() {
+      try {
+        setPublishingBusy(true);
+        appendPhase5Log('Stop scheduled publish clicked.');
+        setStatus('Stopping scheduled publish...', '');
+        const result = await window.phase5API.stopAutoPush();
+        if (!result?.success) throw new Error(result?.message || 'Failed to stop scheduled publish.');
+        appendPhase5Log('Scheduled publish stopped.', 'success');
+        setStatus('Scheduled publish stopped.', 'success');
+      } catch (error) {
+        appendPhase5Log(`Failed to stop scheduled publish: ${error.message}`, 'error');
+        setStatus(`Failed to stop scheduled publish: ${error.message}`, 'error');
+      } finally {
+        setPublishingBusy(false);
+      }
+    }
+
     async function loadConfig() {
       if (!window.phase2API || !window.phase5API) {
         throw new Error('Phase 5 APIs are unavailable in preload.');
@@ -455,6 +1107,34 @@
       const baseCfg = await window.phase2API.getConfig();
       const phase5Cfg = await window.phase5API.getConfig();
       appConfig = buildRuntimeConfig(baseCfg || {}, phase5Cfg || {});
+      if (window.ebaySandboxImportAPI && typeof window.ebaySandboxImportAPI.getConfig === 'function') {
+        const ebayListingsCfg = await window.ebaySandboxImportAPI.getConfig();
+        appConfig = {
+          ...appConfig,
+          ebaySandboxTableName: ebayListingsCfg?.tableName || appConfig.ebaySandboxTableName,
+          ebaySandboxFetchLimit: ebayListingsCfg?.fetchLimit || appConfig.ebaySandboxFetchLimit,
+          ebaySandboxFetchPagingMode: ebayListingsCfg?.fetchPagingMode || appConfig.ebaySandboxFetchPagingMode,
+          ebayListingsAutomation: ebayListingsCfg?.ebayListingsAutomation || {}
+        };
+      }
+      const envSelect = document.getElementById('publish-env-select');
+      if (envSelect) {
+        envSelect.value = appConfig.phase5EbayEnvironment === 'production' ? 'production' : 'sandbox';
+      }
+      const modeSelect = document.getElementById('publish-mode-select');
+      if (modeSelect) {
+        modeSelect.value = String(appConfig.phase5Mode || '').trim().toUpperCase() === 'B' ? 'scheduled' : 'manual';
+      }
+      const automationConfig = appConfig.ebayListingsAutomation || {};
+      const prodTimeEl = document.getElementById('ebay-prod-sandbox-time');
+      if (prodTimeEl) prodTimeEl.value = automationConfig.productionToSandboxTime || '01:00';
+      const sandboxTimeEl = document.getElementById('ebay-sandbox-airtable-time');
+      if (sandboxTimeEl) sandboxTimeEl.value = automationConfig.sandboxToAirtableTime || '03:00';
+      const fetchLimitEl = document.getElementById('ebay-listings-fetch-limit');
+      if (fetchLimitEl) fetchLimitEl.value = String(appConfig.ebaySandboxFetchLimit || 200);
+      const fetchModeEl = document.getElementById('ebay-listings-fetch-paging-mode');
+      if (fetchModeEl) fetchModeEl.value = appConfig.ebaySandboxFetchPagingMode || 'first_page';
+      renderEbayListingScheduleStatus(automationConfig.statuses || {});
       return appConfig;
     }
 
@@ -481,13 +1161,12 @@
       }
 
       tbody.innerHTML = rows.map((batch, idx) => {
-        const disableReason = computeApprovalDisableReason(batch);
-        const canApprove = !disableReason;
+        const approvalWarning = computeApprovalWarning(batch);
         const createdAt = batch.createdTime ? new Date(batch.createdTime).toLocaleString() : '-';
         const safeRowIndex = String(idx);
         return `
           <tr>
-            <td>${esc(batch.batchRecordId || batch.batchId || '-')}</td>
+            <td>${esc(batch.batchId || batch.batchRecordId || '-')}</td>
             <td>${badge(batch.batchStatus || 'Pending')}</td>
             <td>${asNum(batch.totalItems)}</td>
             <td>${asNum(batch.eligibleItemsCount)}</td>
@@ -497,10 +1176,10 @@
             <td>
               <div class="row-actions">
                 <button class="btn small" onclick="viewBatchDetailsByIndex(${safeRowIndex})">View Details</button>
-                <button class="btn small primary" ${canApprove ? '' : `disabled title="${esc(disableReason)}"`} onclick="setStatusForRow(${safeRowIndex}, 'Approved')">Set Approved</button>
+                <button class="btn small primary" onclick="setStatusForRow(${safeRowIndex}, 'Approved')">Set Approved</button>
                 <button class="btn small" onclick="setStatusForRow(${safeRowIndex}, 'Hold')">Set Hold</button>
               </div>
-              ${disableReason ? `<div class="hint" style="margin-top:4px;">${esc(disableReason)}</div>` : ''}
+              ${approvalWarning ? `<div class="hint" style="margin-top:4px;">${esc(approvalWarning)}</div>` : ''}
             </td>
           </tr>
         `;
@@ -519,15 +1198,6 @@
         refreshBtn.disabled = true;
         await loadConfig();
 
-        if (!isSchemaValidated) {
-          setStatus('Validating Phase 5 batch schema...', '');
-          const validation = await window.phase5API.validateBatchSchema(appConfig);
-          if (!validation?.success || validation?.result?.ok === false) {
-            throw new Error(validation?.result?.message || validation?.message || 'Batch schema validation failed.');
-          }
-          isSchemaValidated = true;
-        }
-
         if (!force && cachedSummaryRows.length > 0 && now - lastSummaryFetchedAt < SUMMARY_CACHE_MS) {
           batchRows = cachedSummaryRows.slice();
           renderSummaryCards(batchRows);
@@ -543,6 +1213,7 @@
         batchRows = Array.isArray(result.batches) ? result.batches : [];
         cachedSummaryRows = batchRows.slice();
         lastSummaryFetchedAt = Date.now();
+        isSchemaValidated = true;
         renderSummaryCards(batchRows);
         renderBatchTable(batchRows);
         setStatus(`Loaded ${batchRows.length} batch(es).`, 'success');
@@ -577,8 +1248,8 @@
           <td title="${esc(item.description || '')}">${esc((item.description || '').slice(0, 140) || '-')}</td>
           <td>${esc(item.ebayCategoryId || '-')}</td>
           <td>${badge(item.eligibilityComputed || 'Pending')}</td>
-          <td>${badge(item.hasException || 'No')}</td>
-          <td>${esc(item.masterPartRecord || '-')}</td>
+          <td title="${esc(item.eligibilityReason || '')}">${esc(item.eligibilityReason || '-')}</td>
+          <td>${item.airtableRecordUrl ? `<button class="btn small js-open-external" type="button" data-url="${esc(item.airtableRecordUrl)}">Open</button>` : '-'}</td>
         </tr>
       `;
     }
@@ -588,9 +1259,10 @@
       if (!row) return;
       const loadToken = ++activeDetailLoadToken;
       selectedBatch = row;
-      document.getElementById('drawer-subtitle').textContent = `Batch ${row.batchRecordId || '-'} | Status: ${row.batchStatus || 'Pending'}`;
+      const visibleBatchId = row.batchId || row.batchRecordId || '-';
+      document.getElementById('drawer-subtitle').textContent = `Batch ${visibleBatchId} | Status: ${row.batchStatus || 'Pending'}`;
       document.getElementById('drawer-meta').innerHTML = `
-        <strong>Batch ID:</strong> ${esc(row.batchRecordId || '-')}<br>
+        <strong>Batch ID:</strong> ${esc(visibleBatchId)}<br>
         <strong>Status:</strong> ${badge(row.batchStatus || 'Pending')}<br>
         <strong>Total Items:</strong> ${asNum(row.totalItems)}<br>
         <strong>Eligible:</strong> ${asNum(row.eligibleItemsCount)}<br>
@@ -604,7 +1276,7 @@
       openDrawer();
 
       try {
-        const pageSize = 10;
+        const pageSize = 50;
         let cursor = '';
         let total = 0;
         let loaded = 0;
@@ -669,13 +1341,6 @@
       if (!row) return;
       const next = String(nextStatus || '').trim();
       if (!next) return;
-      if (next === 'Approved') {
-        const reason = computeApprovalDisableReason(row);
-        if (reason) {
-          setStatus(reason, 'error');
-          return;
-        }
-      }
       try {
         setStatus(`Setting batch '${row.batchRecordId}' to '${next}'...`, '');
         const result = await window.phase5API.setBatchStatus({
@@ -695,7 +1360,58 @@
     }
 
     document.addEventListener('DOMContentLoaded', async () => {
+      document.addEventListener('click', async event => {
+        const button = event.target?.closest?.('.js-open-external');
+        if (!button) return;
+        event.preventDefault();
+        try {
+          await openExternalUrl(button.dataset.url || '');
+        } catch (error) {
+          setStatus(`Failed to open Airtable row: ${error.message}`, 'error');
+        }
+      });
+      await loadPhase5Logs();
+      renderPhase5Logs();
+      if (window.phase5API && typeof window.phase5API.onActivityLog === 'function') {
+        window.phase5API.onActivityLog((event, payload) => {
+          const entry = normalizePhase5LogEntry(payload || {});
+          if (entry.source === 'ebay_automation_lock') {
+            const lockMessage = String(entry.message || '').toLowerCase();
+            if (lockMessage.includes(' started.')) {
+              setEbayAutomationBusy(true);
+            } else if (lockMessage.includes(' finished.') || lockMessage.includes('stopped after error')) {
+              setEbayAutomationBusy(false);
+            }
+          }
+          phase5LogEntries.unshift(entry);
+          if (phase5LogEntries.length > 200) {
+            phase5LogEntries = phase5LogEntries.slice(0, 200);
+          }
+          renderPhase5Logs();
+        });
+      }
+      if (window.phase5API && typeof window.phase5API.onActivityLogReset === 'function') {
+        window.phase5API.onActivityLogReset(() => {
+          phase5LogEntries = [];
+          renderPhase5Logs();
+        });
+      }
+      if (window.phase5API && typeof window.phase5API.onProgress === 'function') {
+        window.phase5API.onProgress((event, payload) => {
+          const message = payload?.message || payload?.stage || 'Phase 5 progress update';
+          const type = payload?.stage === 'error' ? 'error' : payload?.stage === 'completed' ? 'success' : '';
+          appendPhase5Log(message, type, { persist: false });
+        });
+      }
+      if (window.ebaySandboxImportAPI && typeof window.ebaySandboxImportAPI.onProgress === 'function') {
+        window.ebaySandboxImportAPI.onProgress((event, payload) => {
+          const message = payload?.message || payload?.stage || 'eBay listings automation update';
+          const type = payload?.stage === 'error' ? 'error' : '';
+          appendPhase5Log(message, type, { persist: false });
+        });
+      }
       await refreshAll();
+      await refreshEbayListingScheduleStatus();
     });
   </script>
 </body>

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain } = require('electron');
+const { app, BrowserWindow, ipcMain, shell } = require('electron');
 const path = require('path');
 const { loadEnv } = require('../config/loadEnv');
 loadEnv();
@@ -13,7 +13,25 @@ const {
   saveReportingConfig,
   getReportingConfig,
   saveInventoryConfig,
-  getInventoryConfig
+  getInventoryConfig,
+  saveTitleOptimizationSourceFields,
+  getTitleOptimizationSourceFields,
+  saveTitleOptimizationSourcePriority,
+  getTitleOptimizationSourcePriority,
+  saveTitleOptimizationTerminologyRules,
+  getTitleOptimizationTerminologyRules,
+  saveTitleOptimizationSynonyms,
+  getTitleOptimizationSynonyms,
+  saveTitleOptimizationPrefixRules,
+  getTitleOptimizationPrefixRules,
+  saveTitleOptimizationRestrictedTerms,
+  getTitleOptimizationRestrictedTerms,
+  saveTitleOptimizationCategoryRules,
+  getTitleOptimizationCategoryRules,
+  saveTitleOptimizationTitleStructures,
+  getTitleOptimizationTitleStructures,
+  saveTitleOptimizationFlagReasons,
+  getTitleOptimizationFlagReasons
 } = require('../config/configStore');
 
 const { initDb, initDbWindowsAuth } = require('../services/db');
@@ -40,6 +58,7 @@ const oauth2Service = require('../services/oauth2Service');
 const { runPhase2, buildPhase2Config } = require('../services/phase2Service');
 const { runPhase3, buildPhase3Config, PARTSHUNTER_STORE_ID } = require('../services/phase3Service');
 const { runPhase4Mirroring, buildPhase4Config, MIRROR_STATE_KEY } = require('../services/phase4MirroringService');
+const { backfillEbayItemSpecificsUrls } = require('../services/masterEbayItemSpecificsUrlService');
 const { runItemSpecificTableSync } = require('../scripts/syncItemSpecificTables');
 const { runPhase4RulesPopulate } = require('../scripts/runPhase4RulesPopulate');
 const { runPhase4BLite, runPhase4BWritebackOnly, runPhase4CMFWritebackOnly, runPhase4CMF, runPhase4DListing } = require('../scripts/runPhase4BLite');
@@ -48,8 +67,12 @@ const { runPhase72FitmentImage } = require('../scripts/runPhase72FitmentImage');
 const { runPhase74TitleDescription } = require('../scripts/runPhase74TitleDescription');
 const { runEbayMockImport } = require('../scripts/runEbayMockImport');
 const { runEbaySandboxInventoryImport } = require('../scripts/runEbaySandboxInventoryImport');
+const { runEbayBrandPropagation } = require('../services/ebayBrandPropagationService');
 const { runPhase5PublishApproved } = require('../services/phase5Service');
 const { Phase5PublishLogService } = require('../services/phase5PublishLogService');
+const {
+  resyncProductionEbayCredentialsFromAirtable
+} = require('../services/ebayCredentialResyncService');
 const {
   validateBatchGovernanceSchema,
   getBatchSummaries,
@@ -63,8 +86,48 @@ const {
   runPhase5AutoPushNow,
   getPhase5AutoPushScheduleStatus
 } = require('../services/phase5AutoPushScheduleService');
+const {
+  startEbayListingsSchedule,
+  stopEbayListingsSchedule,
+  runEbayListingsScheduleNow,
+  getAllEbayListingsScheduleStatuses
+} = require('../services/ebayListingsScheduleService');
 const ClickUpService = require('../services/clickupService');
 const AirtableService = require('../services/airtableService');
+const AirtableSchemaService = require('../services/airtableSchemaService');
+const { createTitleOptimizationSourceFieldsRepository } = require('../services/titleOptimizationSourceFieldsRepository');
+const { registerTitleOptimizationSourceFieldsIpc } = require('./titleOptimizationSourceFieldsIpc');
+const { createTitleOptimizationSourcePriorityRepository } = require('../services/titleOptimizationSourcePriorityRepository');
+const { registerTitleOptimizationSourcePriorityIpc } = require('./titleOptimizationSourcePriorityIpc');
+const { createTitleOptimizationTerminologyRulesRepository } = require('../services/titleOptimizationTerminologyRulesRepository');
+const { registerTitleOptimizationTerminologyRulesIpc } = require('./titleOptimizationTerminologyRulesIpc');
+const { createTitleOptimizationSynonymsRepository } = require('../services/titleOptimizationSynonymsRepository');
+const { registerTitleOptimizationSynonymsIpc } = require('./titleOptimizationSynonymsIpc');
+const { createTitleOptimizationPrefixRulesRepository } = require('../services/titleOptimizationPrefixRulesRepository');
+const { registerTitleOptimizationPrefixRulesIpc } = require('./titleOptimizationPrefixRulesIpc');
+const { createTitleOptimizationRestrictedTermsRepository } = require('../services/titleOptimizationRestrictedTermsRepository');
+const { registerTitleOptimizationRestrictedTermsIpc } = require('./titleOptimizationRestrictedTermsIpc');
+const { createTitleOptimizationCategoryRulesRepository } = require('../services/titleOptimizationCategoryRulesRepository');
+const { registerTitleOptimizationCategoryRulesIpc } = require('./titleOptimizationCategoryRulesIpc');
+const { createTitleOptimizationTitleStructuresRepository } = require('../services/titleOptimizationTitleStructuresRepository');
+const { registerTitleOptimizationTitleStructuresIpc } = require('./titleOptimizationTitleStructuresIpc');
+const { createTitleOptimizationFlagReasonsRepository } = require('../services/titleOptimizationFlagReasonsRepository');
+const { registerTitleOptimizationFlagReasonsIpc } = require('./titleOptimizationFlagReasonsIpc');
+const { getTitleOptimizationSystemRules } = require('../services/titleOptimizationSystemRulesService');
+const { registerTitleOptimizationSystemRulesIpc } = require('./titleOptimizationSystemRulesIpc');
+const { createTitleOptimizationOverviewService } = require('../services/titleOptimizationOverviewService');
+const { registerTitleOptimizationOverviewIpc } = require('./titleOptimizationOverviewIpc');
+const { createTitleOptimizationRuntimeConfigService } = require('../services/titleOptimizationRuntimeConfigService');
+const {
+  AUDIT_BASE_ID: QUICKBOOKS_AUDIT_BASE_ID,
+  getProcessingBreakdownForRun,
+  getQuickBooksAutomationOverview
+} = require('../services/quickBooksOverviewService');
+const {
+  getQuickBooksNotificationOwner,
+  updateQuickBooksNotificationOwner
+} = require('../services/quickBooksNotificationOwnerService');
+const quickBooksAutomationScheduler = require('../services/quickBooksAutomationSchedulerService');
 const phase2WritebackPoller = require('../services/phase2WritebackPollerService');
 const phase2AutoRunService = require('../services/phase2AutoRunService');
 
@@ -72,74 +135,19 @@ let mainWindow;
 let phase4WritebackInterval = null;
 let isPhase4WritebackPollerRunning = false;
 let dbReady = false;
+let ebayAutomationLock = null;
 const LEGACY_EBAY_MOCK_TABLE = 'eBay Listings (API) (Mock)';
 const DEFAULT_EBAY_SANDBOX_TABLE = 'eBay Listings (API)';
 const DEFAULT_EBAY_LISTINGS_TABLE = 'eBay Listings (API)';
 const DEFAULT_EBAY_FETCH_PAGING_MODE = 'first_page';
-const DEFAULT_PHASE74_TITLE_RULES_PROMPT = [
-  'eBay Title Rules Prompt',
-  'Master Instructions - Follow Exactly',
-  '1) Required title structure:',
-  '[YEAR RANGE] [MAKE] [MODEL] [PART] [SIDE] [KEY DETAIL] OEM',
-  '2) Title constraints:',
-  '- Title length must be 65 to 80 characters.',
-  '- Title must end with OEM.',
-  '- OEM must appear once only, and only at the end.',
-  '- Keep title clean, natural, and human-readable.',
-  '- No keyword stuffing.',
-  '3) Never change or remove:',
-  '- Year must remain present after processing.',
-  '- Make must not be changed.',
-  '- Model must not be changed.',
-  '4) Year handling:',
-  '- Convert 2-digit ranges to 4-digit ranges (05-07 => 2005-2007, 13-19 => 2013-2019).',
-  '- If year is missing, do not guess. Leave unchanged or flag for review in reasoningSummary.',
-  '5) Title cleaning:',
-  '- Remove SKU/stock numbers (especially suffix-like IDs).',
-  '- Remove OEM Part text and Used Auto text.',
-  '- Remove extra uses of Part.',
-  '- Keep exactly one OEM at end.',
-  '6) Side standardization (mandatory):',
-  '- Driver side => Driver Left LH',
-  '- Passenger side => Passenger Right RH',
-  '7) SEO part name replacements (mandatory when applicable):',
-  '- Accelerator Parts => Gas Pedal or Accelerator Pedal',
-  '- Anti-Lock Brake Part => ABS Module or ABS Pump or Hydraulic Unit',
-  '- Inside Mirror => Rear View Mirror',
-  '- Throttle Valve Assembly => Throttle Body',
-  '- Fuel Vapor Canister => EVAP Charcoal Canister',
-  '- Audio Equipment Radio => Radio',
-  '- Chassis ECM (590) => choose best single fit: ECM or ECU or PCM',
-  '- Never stack duplicate synonyms.',
-  '8) Extra optimization:',
-  '- Optionally add Tested or OEM Tested when relevant.',
-  '- Keep wording readable and non-spammy.',
-  '9) No duplicate titles (hard rule):',
-  '- Title must be unique against provided existingTitles.',
-  '- If duplicate, apply controlled variation only.',
-  '- Never alter year/make/model for uniqueness.',
-  '10) Length control:',
-  '- If too long, trim extra descriptors.',
-  '- If too short, add relevant detail like Tested, Assembly, or Unit.',
-  '11) Final checks before output:',
-  '- Year present or flagged.',
-  '- Make unchanged.',
-  '- Model unchanged.',
-  '- No SKU/junk text.',
-  '- Side format standardized if side exists.',
-  '- SEO replacements applied where relevant.',
-  '- Ends with OEM once only.',
-  '- 65-80 chars.',
-  '- Clean/readable.',
-  '- Unique against existingTitles.'
-].join('\n');
+const PHASE5_ACTIVITY_LOGS_KEY = 'phase5ActivityLogs';
 
 function resolvePhase74TitleRulesPrompt(...candidates) {
   for (const candidate of candidates) {
     const value = String(candidate || '').trim();
     if (value) return value;
   }
-  return DEFAULT_PHASE74_TITLE_RULES_PROMPT;
+  return '';
 }
 
 function parseBoolean(value, defaultValue = false) {
@@ -184,6 +192,78 @@ function normalizeEbayEnvironment(value) {
 
 function normalizeText(value) {
   return String(value || '').trim();
+}
+
+function resolveQuickBooksEnvironment(value = '') {
+  return 'PRODUCTION';
+}
+
+function resolveQuickBooksAirtableToken() {
+  const storedPhase2 = getInventoryConfig('phase2Config') || {};
+  const masterPartsConfig = buildPhase2Config(storedPhase2);
+  return normalizeText(
+    process.env.QUICKBOOKS_AIRTABLE_TOKEN ||
+    masterPartsConfig.airtableToken ||
+    storedPhase2.airtableToken ||
+    process.env.AIRTABLE_TOKEN ||
+    ''
+  );
+}
+
+function resolveQuickBooksClickUpToken() {
+  const storedPhase2 = getInventoryConfig('phase2Config') || {};
+  return normalizeText(storedPhase2.clickupToken || process.env.CLICKUP_TOKEN || '');
+}
+
+function resolveQuickBooksClickUpTeamId() {
+  return normalizeText(process.env.QUICKBOOKS_CLICKUP_TEAM_ID || process.env.CLICKUP_TEAM_ID || '');
+}
+
+let quickBooksClickUpMembersCache = {
+  teamId: '',
+  fetchedAt: 0,
+  users: []
+};
+
+async function getQuickBooksClickUpMembers(forceRefresh = false) {
+  const token = resolveQuickBooksClickUpToken();
+  const teamId = resolveQuickBooksClickUpTeamId();
+  if (!token) {
+    throw new Error('ClickUp token is required to load users.');
+  }
+
+  const cacheAgeMs = Date.now() - Number(quickBooksClickUpMembersCache.fetchedAt || 0);
+  if (
+    !forceRefresh &&
+    quickBooksClickUpMembersCache.teamId === teamId &&
+    Array.isArray(quickBooksClickUpMembersCache.users) &&
+    quickBooksClickUpMembersCache.users.length > 0 &&
+    cacheAgeMs < 5 * 60 * 1000
+  ) {
+    return quickBooksClickUpMembersCache.users;
+  }
+
+  const clickupService = new ClickUpService({ token });
+  const users = await clickupService.fetchWorkspaceMembers(teamId);
+  quickBooksClickUpMembersCache = {
+    teamId,
+    fetchedAt: Date.now(),
+    users
+  };
+  return users;
+}
+
+function filterClickUpUsers(users = [], searchTerm = '') {
+  const query = normalizeText(searchTerm).toLowerCase();
+  const filtered = !query
+    ? users
+    : users.filter(user => [
+        user.name,
+        user.username,
+        user.email,
+        user.id
+      ].some(value => normalizeText(value).toLowerCase().includes(query)));
+  return filtered.slice(0, 50);
 }
 
 function normalizeUpperIpn(value) {
@@ -263,6 +343,14 @@ function hasPopulatedValue(value) {
   return Boolean(normalizeText(value));
 }
 
+function formatBatchGapIpnSample(label, ipns = [], limit = 8) {
+  const list = Array.isArray(ipns) ? ipns.map(item => normalizeUpperIpn(item)).filter(Boolean) : [];
+  if (list.length === 0) return `${label}=none`;
+  const sample = list.slice(0, limit).join(', ');
+  const suffix = list.length > limit ? ` ... +${list.length - limit} more` : '';
+  return `${label}=${sample}${suffix}`;
+}
+
 function summarizeBatchGaps({
   batchIpns = [],
   listingRows = [],
@@ -301,7 +389,12 @@ function summarizeBatchGaps({
         const fields = row?.fields || {};
         const title = normalizeText(fields['Item Title']);
         const description = normalizeText(fields['Item Description']);
-        return !title || !description;
+        const titleReviewStatus = normalizeText(fields['Title Review Status']).toLowerCase();
+        const routedToReview =
+          titleReviewStatus === 'needs review' ||
+          titleReviewStatus === 'airbag - locked' ||
+          titleReviewStatus === 'skipped - manual override';
+        return (!title || !description) && !routedToReview;
       });
       if (hasAnyMissingListingOutput) missingTitleDescriptionIpns.push(ipn);
     }
@@ -347,7 +440,8 @@ async function evaluateBatchOutputGaps({
     selectFields: [
       'IPN (Interchange Part Number)',
       'Item Title',
-      'Item Description'
+      'Item Description',
+      'Title Review Status'
     ]
   });
   const masterRows = await fetchAirtableRowsByIpnSet({
@@ -584,6 +678,66 @@ function normalizeAndAttachEbayCredentials(existing = {}, incoming = {}) {
   return merged;
 }
 
+function tryParseJson(value) {
+  if (typeof value !== 'string') return null;
+  try {
+    return JSON.parse(value);
+  } catch (_) {
+    return null;
+  }
+}
+
+function truncateForLog(value, maxLength = 500) {
+  const text = String(value || '').replace(/\s+/g, ' ').trim();
+  if (!text) return '';
+  if (text.length <= maxLength) return text;
+  return `${text.slice(0, maxLength)}...`;
+}
+
+function serializeErrorPayload(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  try {
+    return JSON.stringify(value);
+  } catch (_) {
+    return String(value);
+  }
+}
+
+function extractRequestModelFromError(error) {
+  const raw = error?.config?.data ?? error?.response?.config?.data;
+  if (!raw) return '';
+  const parsed = typeof raw === 'string' ? tryParseJson(raw) : raw;
+  if (!parsed || typeof parsed !== 'object') return '';
+  return normalizeText(parsed.model || parsed.model_id || parsed?.input?.model || '');
+}
+
+function formatErrorDebugContext(error) {
+  const parts = [];
+  const code = normalizeText(error?.code || '');
+  const method = normalizeText(error?.config?.method || error?.response?.config?.method).toUpperCase();
+  const url = normalizeText(error?.config?.url || error?.response?.config?.url);
+  const model = extractRequestModelFromError(error);
+  const requestId = normalizeText(error?.response?.headers?.['x-request-id'] || error?.response?.headers?.['request-id'] || '');
+  const responseSnippet = truncateForLog(serializeErrorPayload(error?.response?.data), 700);
+  const stackSnippet = truncateForLog(
+    String(error?.stack || '')
+      .split(/\r?\n/)
+      .map(line => line.trim())
+      .filter(Boolean)
+      .slice(0, 2)
+      .join(' | '),
+    400
+  );
+  if (code) parts.push(`code=${code}`);
+  if (method || url) parts.push(`request=${method || 'GET'} ${url}`);
+  if (model) parts.push(`model=${model}`);
+  if (requestId) parts.push(`requestId=${requestId}`);
+  if (responseSnippet) parts.push(`response=${responseSnippet}`);
+  if (stackSnippet) parts.push(`stack=${stackSnippet}`);
+  return parts.join(' | ');
+}
+
 function formatDetailedErrorMessage(error) {
   const status = error?.response?.status;
   const payload = error?.response?.data;
@@ -602,7 +756,15 @@ function formatDetailedErrorMessage(error) {
     payload?.error ||
     error?.message ||
     'Unknown error';
-  return status ? `HTTP ${status}: ${detail}` : String(detail);
+  const code = normalizeText(error?.code || '');
+  const model = extractRequestModelFromError(error);
+  const requestId = normalizeText(error?.response?.headers?.['x-request-id'] || error?.response?.headers?.['request-id'] || '');
+  const extras = [];
+  if (code) extras.push(`code=${code}`);
+  if (model) extras.push(`model=${model}`);
+  if (requestId) extras.push(`requestId=${requestId}`);
+  const suffix = extras.length > 0 ? ` (${extras.join(', ')})` : '';
+  return status ? `HTTP ${status}: ${detail}${suffix}` : `${String(detail)}${suffix}`;
 }
 
 function emitInventoryAutoChainLog(text, level = 'info') {
@@ -623,6 +785,214 @@ function emitInventoryAutoChainLog(text, level = 'info') {
         message
       });
     }
+  } catch (_) {}
+
+  try {
+    const existing = getInventoryConfig('inventoryAutoChainLogs') || [];
+    const entry = {
+      time: new Date().toLocaleTimeString(),
+      text: `[Auto Chain] ${message}`,
+      level: level === 'error' ? 'error' : 'info',
+      at: new Date().toISOString()
+    };
+    existing.unshift(entry);
+    if (existing.length > 300) {
+      existing.length = 300;
+    }
+    saveInventoryConfig('inventoryAutoChainLogs', existing);
+  } catch (_) {}
+}
+
+function normalizePhase5LogType(type = '') {
+  const value = String(type || '').trim().toLowerCase();
+  if (value === 'error' || value === 'success') return value;
+  return '';
+}
+
+function getPhase5ActivityLogs() {
+  const logs = getInventoryConfig(PHASE5_ACTIVITY_LOGS_KEY);
+  return Array.isArray(logs) ? logs : [];
+}
+
+function clearPhase5ActivityLogs(reason = '') {
+  saveInventoryConfig(PHASE5_ACTIVITY_LOGS_KEY, []);
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      mainWindow.webContents.send('phase5:activity-log-reset', {
+        at: new Date().toISOString(),
+        reason: String(reason || '').trim()
+      });
+    }
+  } catch (_) {}
+}
+
+function appendPhase5ActivityLog(message, type = '', source = 'phase5') {
+  const text = String(message || '').trim();
+  if (!text) return null;
+  const now = new Date();
+  const entry = {
+    time: now.toLocaleTimeString(),
+    message: text,
+    type: normalizePhase5LogType(type),
+    source: String(source || 'phase5').trim() || 'phase5',
+    at: now.toISOString()
+  };
+  const logs = getPhase5ActivityLogs();
+  logs.unshift(entry);
+  if (logs.length > 300) logs.length = 300;
+  saveInventoryConfig(PHASE5_ACTIVITY_LOGS_KEY, logs);
+  return entry;
+}
+
+function emitPhase5ActivityLog(sender, message, type = '', source = 'phase5') {
+  const entry = appendPhase5ActivityLog(message, type, source);
+  if (!entry) return null;
+  try {
+    if (sender && !sender.isDestroyed()) {
+      sender.send('phase5:activity-log', entry);
+    } else if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      mainWindow.webContents.send('phase5:activity-log', entry);
+    }
+  } catch (_) {}
+  return entry;
+}
+
+function progressLogType(payload = {}) {
+  const stage = normalizeText(payload?.stage).toLowerCase();
+  const message = normalizeText(payload?.message).toLowerCase();
+  if (stage === 'error' || stage.includes('failed') || stage.includes('error') || message.includes('failed')) {
+    return 'error';
+  }
+  if (stage === 'completed' || stage.includes('complete') || message.includes(' completed')) {
+    return 'success';
+  }
+  return '';
+}
+
+function getEbayAutomationLockStatus() {
+  return ebayAutomationLock
+    ? {
+        running: true,
+        key: ebayAutomationLock.key,
+        label: ebayAutomationLock.label,
+        startedAt: ebayAutomationLock.startedAt
+      }
+    : {
+        running: false,
+        key: '',
+        label: '',
+        startedAt: ''
+      };
+}
+
+function acquireEbayAutomationLock(key = '', label = '') {
+  if (ebayAutomationLock) {
+    return {
+      acquired: false,
+      status: getEbayAutomationLockStatus(),
+      message:
+        `Another eBay automation is already running: ${ebayAutomationLock.label || ebayAutomationLock.key}. ` +
+        'Please wait for it to finish before starting another fetch or publish.'
+    };
+  }
+  clearPhase5ActivityLogs(`starting:${String(key || '').trim()}`);
+  ebayAutomationLock = {
+    key: String(key || 'ebay_automation').trim() || 'ebay_automation',
+    label: String(label || 'eBay automation').trim() || 'eBay automation',
+    startedAt: new Date().toISOString()
+  };
+  return {
+    acquired: true,
+    status: getEbayAutomationLockStatus()
+  };
+}
+
+function releaseEbayAutomationLock(key = '') {
+  if (!ebayAutomationLock) return;
+  if (key && ebayAutomationLock.key !== key) return;
+  ebayAutomationLock = null;
+}
+
+async function withEbayAutomationLock(key = '', label = '', sender = null, runner = async () => ({})) {
+  const lock = acquireEbayAutomationLock(key, label);
+  if (!lock.acquired) {
+    emitPhase5ActivityLog(sender, lock.message, 'error', 'ebay_automation_lock');
+    return {
+      success: false,
+      skipped: true,
+      reason: 'ebay_automation_already_running',
+      message: lock.message,
+      lock: lock.status
+    };
+  }
+  emitPhase5ActivityLog(sender, `${label} started.`, '', 'ebay_automation_lock');
+  let completed = false;
+  try {
+    const result = await runner();
+    completed = result?.success !== false;
+    return result;
+  } catch (error) {
+    completed = false;
+    throw error;
+  } finally {
+    releaseEbayAutomationLock(key);
+    emitPhase5ActivityLog(
+      sender,
+      completed ? `${label} finished.` : `${label} stopped after error.`,
+      completed ? 'success' : 'error',
+      'ebay_automation_lock'
+    );
+  }
+}
+
+function buildInventoryAutoChainLogEntry(text, level = 'info') {
+  const message = String(text || '').trim();
+  if (!message) return null;
+  const normalizedLevel = level === 'error' ? 'error' : 'info';
+  const now = new Date();
+  return {
+    time: now.toLocaleTimeString(),
+    text: `[Auto Chain] ${message}`,
+    level: normalizedLevel,
+    at: now.toISOString()
+  };
+}
+
+function sendInventoryAutoChainLogEvent(channel, payload) {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      mainWindow.webContents.send(channel, payload);
+    }
+  } catch (_) {}
+}
+
+function resetInventoryAutoChainLogs(reason = '') {
+  try {
+    saveInventoryConfig('inventoryAutoChainLogs', []);
+  } catch (_) {}
+  sendInventoryAutoChainLogEvent('inventory:auto-chain-log-reset', {
+    at: new Date().toISOString(),
+    reason: String(reason || '').trim()
+  });
+}
+
+function compactInventoryAutoChainLogsToSuccessOnly() {
+  try {
+    const existing = Array.isArray(getInventoryConfig('inventoryAutoChainLogs'))
+      ? getInventoryConfig('inventoryAutoChainLogs')
+      : [];
+    const compacted = existing.filter(entry => {
+      const text = String(entry?.text || '').toLowerCase();
+      if (!text) return false;
+      if (String(entry?.level || '').toLowerCase() === 'error') return false;
+      if (text.includes('skipped') || text.includes('failed') || text.includes('error')) return false;
+      return text.includes('completed') || text.includes('passed') || text.includes('successfully');
+    });
+    saveInventoryConfig('inventoryAutoChainLogs', compacted);
+    sendInventoryAutoChainLogEvent('inventory:auto-chain-log-replace', {
+      at: new Date().toISOString(),
+      entries: compacted
+    });
   } catch (_) {}
 }
 
@@ -696,6 +1066,7 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     ...runtime
   };
   const summary = {};
+  resetInventoryAutoChainLogs('post_import_start');
   const firstNonEmpty = (...values) => {
     for (const value of values) {
       const text = normalizeText(value);
@@ -753,6 +1124,25 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
         emitInventoryAutoChainLog(`Post-import automation: ${phaseLabel} -> ${message}`);
       }
     };
+  };
+
+  const runTrackedPostImportPhase = async (phaseKey, phaseLabel, runner) => {
+    try {
+      return await runner();
+    } catch (error) {
+      error.postImportPhaseKey = error?.postImportPhaseKey || phaseKey;
+      error.postImportPhaseLabel = error?.postImportPhaseLabel || phaseLabel;
+      const detail = formatDetailedErrorMessage(error);
+      const debug = formatErrorDebugContext(error);
+      summary.failedPhaseKey = phaseKey;
+      summary.failedPhaseLabel = phaseLabel;
+      summary[`${phaseKey}Error`] = detail;
+      emitInventoryAutoChainLog(`Post-import automation: ${phaseLabel} failed: ${detail}`, 'error');
+      if (debug) {
+        emitInventoryAutoChainLog(`Post-import automation: ${phaseLabel} debug: ${debug}`, 'error');
+      }
+      throw error;
+    }
   };
 
   emitStepProgress('ebaysandbox_post_import_start', 99, 'Post-import automation started.');
@@ -814,10 +1204,12 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
   }
 
   const phase4RulesDriveFile = String(
-    firstNonEmpty(runtime.phase4RulesDriveFile, persisted.phase4RulesDriveFile) ||
-      process.env.PHASE4_RULES_DRIVE_FILE ||
-      process.env.ITEM_SPECIFIC_RULES_DRIVE_FILE ||
-      ''
+    firstNonEmpty(
+      runtime.phase4RulesTableName,
+      persisted.phase4RulesTableName,
+      process.env.PHASE4_RULES_TABLE,
+      'ebay Item Specific Rules'
+    ) || ''
   ).trim();
   const phase4OpenAiKey = String(firstNonEmpty(runtime.openaiApiKey, persisted.openaiApiKey) || process.env.OPENAI_API_KEY || '').trim();
   const phase4BListId = String(
@@ -841,7 +1233,8 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     openaiApiKey: phase4OpenAiKey,
     phase4BClickupListId: phase4BListId,
     phase4CClickupListId: phase4CListId,
-    phase4RulesDriveFile
+    phase4RulesDriveFile,
+    phase4RulesTableName: phase4RulesDriveFile
   };
   const chainBase = await attachPhase5PublishedState(chainBaseBase, 'post-import');
   const missingPhase4Config = [];
@@ -849,7 +1242,7 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
   if (!resolvedAirtableBaseId) missingPhase4Config.push('airtableBaseId');
   if (!resolvedItemSpecificsBaseId) missingPhase4Config.push('itemSpecificsBaseId');
   if (!resolvedClickupToken) missingPhase4Config.push('clickupToken');
-  if (!phase4RulesDriveFile) missingPhase4Config.push('phase4RulesDriveFile');
+  if (!phase4RulesDriveFile) missingPhase4Config.push('phase4RulesTableName');
   if (!phase4OpenAiKey) missingPhase4Config.push('openaiApiKey');
   if (!phase4BListId) missingPhase4Config.push('phase4BClickupListId');
   if (!phase4CListId) missingPhase4Config.push('phase4CClickupListId');
@@ -884,12 +1277,12 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     typeof stored.phase4DryRun === 'boolean'
       ? stored.phase4DryRun
       : false;
-  summary.phase4Mirror = await runPhase4Mirroring({
+  summary.phase4Mirror = await runTrackedPostImportPhase('phase4Mirror', 'Phase 4 Mirror', () => runPhase4Mirroring({
     ...chainBase,
     dryRun: phase4MirrorDryRun,
     authContext: 'inventory',
     phase4SharedMasterRows: sharedMasterContext?.masterRows
-  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase4mirror', 'Phase 4 Mirror'));
+  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase4mirror', 'Phase 4 Mirror')));
   emitInventoryAutoChainLog(
     `Post-import automation: Phase 4 Mirror completed ` +
       `(created=${summary.phase4Mirror?.ipnRowsCreated || 0}, ` +
@@ -903,40 +1296,44 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     typeof stored.phase4RulesDryRun === 'boolean'
       ? stored.phase4RulesDryRun
       : false;
-  summary.phase4A = await runPhase4RulesPopulate({
+  summary.phase4A = await runTrackedPostImportPhase('phase4A', 'Phase 4A', () => runPhase4RulesPopulate({
     ...chainBase,
     dryRun: rulesDryRun,
     execute: !rulesDryRun,
     ruleTypes: ['F'],
     authContext: 'inventory',
-    rulesDriveFile: phase4RulesDriveFile,
+    rulesTableName: phase4RulesDriveFile,
     globalDefaultsTable: String(
       stored.phase4GlobalDefaultsTable ||
         process.env.PHASE4_GLOBAL_DEFAULTS_TABLE ||
         'Fixed Item Specifics (Global Defaults)'
     ).trim(),
-    logicSheetName: String(stored.phase4RulesLogicSheet || 'Logic').trim(),
     phase4SharedMasterRows: sharedMasterContext?.masterRows,
     phase4SharedMasterIpnSet: sharedMasterContext?.masterIpnSet
-  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase4a', 'Phase 4A'));
-  emitInventoryAutoChainLog(`Post-import automation: Phase 4A completed (updated=${summary.phase4A?.fixedFieldsUpdated || 0})`);
+  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase4a', 'Phase 4A')));
+  emitInventoryAutoChainLog(
+    `Post-import automation: Phase 4A completed ` +
+      `(planned=${summary.phase4A?.fixedFieldsPlanned || 0}, ` +
+      `updated=${summary.phase4A?.fixedFieldsUpdated || 0}, ` +
+      `skippedFilled=${summary.phase4A?.fixedFieldsSkippedAlreadyFilled || 0}, ` +
+      `rowsInScope=${summary.phase4A?.rowsInListingsScope || 0})`
+  );
 
   emitStepProgress('ebaysandbox_post_import_phase4b', 99, 'Running Phase 4B-lite...');
   const bliteDryRun =
     typeof stored.phase4BLiteDryRun === 'boolean'
       ? stored.phase4BLiteDryRun
       : false;
-  summary.phase4B = await runPhase4BLite({
+  summary.phase4B = await runTrackedPostImportPhase('phase4B', 'Phase 4B-lite', () => runPhase4BLite({
     ...chainBase,
     dryRun: bliteDryRun,
     execute: !bliteDryRun,
     authContext: 'inventory',
     rulesDriveFile: phase4RulesDriveFile,
-    logicSheetName: String(stored.phase4RulesLogicSheet || 'Logic').trim(),
     testTableName: '',
     testMaxTables: 0,
     openaiApiKey: phase4OpenAiKey,
-    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
     openaiBaseUrl: String(stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
     phase4BClickupListName: String(stored.phase4BClickupListName || '').trim(),
     phase4BClickupListId: phase4BListId,
@@ -947,10 +1344,15 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     ).trim(),
     phase4SharedMasterRows: sharedMasterContext?.masterRows,
     phase4SharedMasterByIpn: sharedMasterContext?.masterByIpn
-  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase4b', 'Phase 4B-lite'));
+  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase4b', 'Phase 4B-lite')));
   emitInventoryAutoChainLog(
     `Post-import automation: Phase 4B completed ` +
-      `(vmfUpdated=${summary.phase4B?.vmfFieldsUpdated || 0}, vmfTasksCreated=${summary.phase4B?.vmfTasksCreated || 0})`
+      `(vfUpdated=${summary.phase4B?.vfFieldsUpdated || 0}, ` +
+      `vmfUpdated=${summary.phase4B?.vmfFieldsUpdated || 0}, ` +
+      `vmfTasksCreated=${summary.phase4B?.vmfLowConfidenceTasksCreated || 0}, ` +
+      `vmfTasksUpdated=${summary.phase4B?.vmfLowConfidenceTasksUpdated || 0}, ` +
+      `writebackSucceeded=${summary.phase4B?.vmfDeterminedWritebackSucceeded || 0}, ` +
+      `webSearchUsed=${summary.phase4B?.aiWebSearchUsed || 0})`
   );
 
   emitStepProgress('ebaysandbox_post_import_phase4c', 99, 'Running Phase 4C...');
@@ -958,13 +1360,12 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     typeof stored.phase4CMFDryRun === 'boolean'
       ? stored.phase4CMFDryRun
       : false;
-  summary.phase4C = await runPhase4CMF({
+  summary.phase4C = await runTrackedPostImportPhase('phase4C', 'Phase 4C', () => runPhase4CMF({
     ...chainBase,
     dryRun: cmfDryRun,
     execute: !cmfDryRun,
     authContext: 'inventory',
     rulesDriveFile: phase4RulesDriveFile,
-    logicSheetName: String(stored.phase4RulesLogicSheet || 'Logic').trim(),
     phase4CClickupListName: String(
       stored.phase4CClickupListName || stored.phase4BClickupListName || ''
     ).trim(),
@@ -976,10 +1377,13 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
         process.env.PHASE4B_CLICKUP_OPEN_STATUS ||
         'To Do'
     ).trim()
-  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase4c', 'Phase 4C'));
+  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase4c', 'Phase 4C')));
   emitInventoryAutoChainLog(
     `Post-import automation: Phase 4C completed ` +
-      `(mfTasksCreated=${summary.phase4C?.mfTasksCreated || 0}, mfWritebacksCompleted=${summary.phase4C?.mfWritebacksCompleted || 0})`
+      `(mfTasksCreated=${summary.phase4C?.mfTasksCreated || 0}, ` +
+      `mfTasksUpdated=${summary.phase4C?.mfTasksUpdated || 0}, ` +
+      `mfWritebacksCompleted=${summary.phase4C?.mfWritebacksCompleted || 0}, ` +
+      `rowsInScope=${summary.phase4C?.rowsInListingsScope || 0})`
   );
 
   emitStepProgress('ebaysandbox_post_import_phase4d', 99, 'Running Phase 4D...');
@@ -987,13 +1391,12 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     typeof stored.phase4DDryRun === 'boolean'
       ? stored.phase4DDryRun
       : false;
-  summary.phase4D = await runPhase4DListing({
+  summary.phase4D = await runTrackedPostImportPhase('phase4D', 'Phase 4D', () => runPhase4DListing({
     ...chainBase,
     dryRun: dDryRun,
     execute: !dDryRun,
     authContext: 'inventory',
     rulesDriveFile: phase4RulesDriveFile,
-    logicSheetName: String(stored.phase4RulesLogicSheet || 'Logic').trim(),
     phase4GlobalDefaultsTable: String(
       stored.phase4GlobalDefaultsTable ||
         process.env.PHASE4_GLOBAL_DEFAULTS_TABLE ||
@@ -1002,11 +1405,11 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     phase4DListingsTable: listingsTable,
     phase4DTestIpn: '',
     openaiApiKey: phase4OpenAiKey,
-    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
     openaiBaseUrl: String(stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
     phase4SharedMasterRows: sharedMasterContext?.masterRows,
     phase4SharedMasterByIpn: sharedMasterContext?.masterByIpn
-  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase4d', 'Phase 4D'));
+  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase4d', 'Phase 4D')));
   emitInventoryAutoChainLog(
     `Post-import automation: Phase 4D completed ` +
       `(table='${summary.phase4D?.listingsTable || listingsTable}', writes=${summary.phase4D?.totalWrites || 0}, listingsEligible=${summary.phase4D?.listingsEligible || 0})`
@@ -1023,7 +1426,7 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
   }
 
   emitStepProgress('ebaysandbox_post_import_phase6', 99, 'Running Phase 6 fitment extraction...');
-  summary.phase6 = await runPhase6Fitment({
+  summary.phase6 = await runTrackedPostImportPhase('phase6', 'Phase 6', () => runPhase6Fitment({
     ...chainBase,
     phase6ListingsTable: listingsTable,
     phaseSharedMasterTable: sharedMasterContext?.masterTable,
@@ -1031,7 +1434,7 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     phaseSharedMasterByIpn: sharedMasterContext?.masterByIpn,
     airtableMasterTable: String(stored.airtableMasterTable || process.env.AIRTABLE_MASTER_TABLE || 'Master Parts Table').trim(),
     openaiApiKey: String(stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
     openaiBaseUrl: String(stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
     phase6PromptCacheEnabled:
       String(stored.phase6PromptCacheEnabled ?? process.env.PHASE6_PROMPT_CACHE_ENABLED ?? 'true').trim().toLowerCase() !==
@@ -1045,11 +1448,11 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     phase6TestIpns: '',
     phase6MaxIpns: 0,
     sampleLimit: Number(stored.phase6SampleLimit || process.env.PHASE6_SAMPLE_LIMIT || 20) || 20
-  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase6', 'Phase 6'));
+  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase6', 'Phase 6')));
   emitInventoryAutoChainLog(`Post-import automation: Phase 6 completed (updated=${summary.phase6?.masterPartsUpdated || 0})`);
 
   emitStepProgress('ebaysandbox_post_import_phase72', 99, 'Running Phase 7.2 fitment image generation...');
-  summary.phase72 = await runPhase72FitmentImage({
+  summary.phase72 = await runTrackedPostImportPhase('phase72', 'Phase 7.2', () => runPhase72FitmentImage({
     ...chainBase,
     phaseSharedMasterTable: sharedMasterContext?.masterTable,
     phaseSharedMasterRows: sharedMasterContext?.masterRows,
@@ -1063,14 +1466,14 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     phase72ForceRegenerate:
       String(stored.phase72ForceRegenerate ?? process.env.PHASE72_FORCE_REGENERATE ?? 'false').trim().toLowerCase() === 'true',
     sampleLimit: Number(stored.phase72SampleLimit || process.env.PHASE72_SAMPLE_LIMIT || 20) || 20
-  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase72', 'Phase 7.2'));
+  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase72', 'Phase 7.2')));
   emitInventoryAutoChainLog(
     `Post-import automation: Phase 7.2 completed ` +
       `(generated=${summary.phase72?.fitmentImagesGenerated || 0}, alreadyPresent=${summary.phase72?.fitmentImagesAlreadyPresent || 0})`
   );
 
   emitStepProgress('ebaysandbox_post_import_phase74', 99, 'Running Phase 7.4 title/description generation...');
-  summary.phase74 = await runPhase74TitleDescription({
+  summary.phase74 = await runTrackedPostImportPhase('phase74', 'Phase 7.4', () => runPhase74TitleDescription({
     ...chainBase,
     phaseSharedMasterTable: sharedMasterContext?.masterTable,
     phaseSharedMasterRows: sharedMasterContext?.masterRows,
@@ -1078,10 +1481,9 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     phase74ListingsTable: listingsTable,
     airtableMasterTable: String(stored.airtableMasterTable || process.env.AIRTABLE_MASTER_TABLE || 'Master Parts Table').trim(),
     openaiApiKey: String(stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
     phase74TitleRulesPrompt: resolvePhase74TitleRulesPrompt(
-      stored.phase74TitleRulesPrompt,
-      process.env.PHASE74_TITLE_RULES_PROMPT
+      stored.phase74TitleRulesPrompt
     ),
     openaiBaseUrl: String(stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
     phase74PromptCacheEnabled:
@@ -1095,11 +1497,13 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
     ).trim(),
     phase74TestIpns: '',
     phase74MaxListings: 0,
+    titleOptimizationRuntimeLoadSnapshot: loadTitleOptimizationRuntimeSnapshot,
     sampleLimit: Number(stored.phase74SampleLimit || process.env.PHASE74_SAMPLE_LIMIT || 20) || 20
-  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase74', 'Phase 7.4'));
+  }, buildPostImportProgressBridge('ebaysandbox_post_import_phase74', 'Phase 7.4')));
   emitInventoryAutoChainLog(
     `Post-import automation: Phase 7.4 completed ` +
       `(titles=${summary.phase74?.titleGenerated || 0}, descriptions=${summary.phase74?.descriptionGenerated || 0}, ` +
+      `aiFailures=${summary.phase74?.aiFailures || 0}, skippedNoChange=${summary.phase74?.skippedNoChange || 0}, ` +
       `writesAttempted=${summary.phase74?.writesAttempted || 0}, writesSucceeded=${summary.phase74?.writesSucceeded || 0}, ` +
       `writesFailed=${summary.phase74?.writeFailures || 0})`
   );
@@ -1191,7 +1595,14 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
           `imageMissing=${passSummary.before.missingFitmentImage}, ` +
           `titleDescMissing=${passSummary.before.missingTitleDescription})`
       );
-
+      emitInventoryAutoChainLog(
+        `Post-import automation: batch guard pass ${pass} before rerun details | ` +
+          `${formatBatchGapIpnSample('fitmentIpns', finalGaps.missingFitmentIpns)} | ` +
+          `${formatBatchGapIpnSample('imageIpns', finalGaps.missingFitmentImageIpns)} | ` +
+          `${formatBatchGapIpnSample('titleDescIpns', finalGaps.missingTitleDescriptionIpns)} | ` +
+          `${formatBatchGapIpnSample('listingRowMissingIpns', finalGaps.missingListingRowsIpns)} | ` +
+          `${formatBatchGapIpnSample('masterRowMissingIpns', finalGaps.missingMasterRowsIpns)}`
+      );
       if (finalGaps.missingFitmentIpns.length > 0) {
         emitStepProgress('ebaysandbox_post_import_guard', 99, `Batch guard pass ${pass}: rerunning Phase 6 for missing fitment...`);
         passSummary.phase6Retry = await runPhase6Fitment({
@@ -1202,7 +1613,7 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
           phaseSharedMasterByIpn: sharedMasterContext?.masterByIpn,
           airtableMasterTable: masterTableName,
           openaiApiKey: String(stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-          openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+          openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
           openaiBaseUrl: String(stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
           phase6PromptCacheEnabled:
             String(stored.phase6PromptCacheEnabled ?? process.env.PHASE6_PROMPT_CACHE_ENABLED ?? 'true').trim().toLowerCase() !==
@@ -1251,10 +1662,9 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
           phase74ListingsTable: listingsTable,
           airtableMasterTable: masterTableName,
           openaiApiKey: String(stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-          openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+          openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
           phase74TitleRulesPrompt: resolvePhase74TitleRulesPrompt(
-            stored.phase74TitleRulesPrompt,
-            process.env.PHASE74_TITLE_RULES_PROMPT
+            stored.phase74TitleRulesPrompt
           ),
           openaiBaseUrl: String(stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
           phase74PromptCacheEnabled:
@@ -1268,6 +1678,7 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
           ).trim(),
           phase74TestIpns: finalGaps.missingTitleDescriptionIpns.join(','),
           phase74MaxListings: 0,
+          titleOptimizationRuntimeLoadSnapshot: loadTitleOptimizationRuntimeSnapshot,
           sampleLimit: Number(stored.phase74SampleLimit || process.env.PHASE74_SAMPLE_LIMIT || 20) || 20
         }, buildPostImportProgressBridge('ebaysandbox_post_import_guard', `Batch Guard Phase 7.4 pass ${pass}`));
       }
@@ -1291,6 +1702,14 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
           `(fitmentMissing=${passSummary.after.missingFitment}, ` +
           `imageMissing=${passSummary.after.missingFitmentImage}, ` +
           `titleDescMissing=${passSummary.after.missingTitleDescription})`
+      );
+      emitInventoryAutoChainLog(
+        `Post-import automation: batch guard pass ${pass} after rerun details | ` +
+          `${formatBatchGapIpnSample('fitmentIpns', finalGaps.missingFitmentIpns)} | ` +
+          `${formatBatchGapIpnSample('imageIpns', finalGaps.missingFitmentImageIpns)} | ` +
+          `${formatBatchGapIpnSample('titleDescIpns', finalGaps.missingTitleDescriptionIpns)} | ` +
+          `${formatBatchGapIpnSample('listingRowMissingIpns', finalGaps.missingListingRowsIpns)} | ` +
+          `${formatBatchGapIpnSample('masterRowMissingIpns', finalGaps.missingMasterRowsIpns)}`
       );
     }
 
@@ -1331,6 +1750,15 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
           `titleDesc=${finalGaps.missingTitleDescriptionIpns.length}).`,
         'error'
       );
+      emitInventoryAutoChainLog(
+        `Post-import automation: batch completeness guard unresolved details | ` +
+          `${formatBatchGapIpnSample('fitmentIpns', finalGaps.missingFitmentIpns)} | ` +
+          `${formatBatchGapIpnSample('imageIpns', finalGaps.missingFitmentImageIpns)} | ` +
+          `${formatBatchGapIpnSample('titleDescIpns', finalGaps.missingTitleDescriptionIpns)} | ` +
+          `${formatBatchGapIpnSample('listingRowMissingIpns', finalGaps.missingListingRowsIpns)} | ` +
+          `${formatBatchGapIpnSample('masterRowMissingIpns', finalGaps.missingMasterRowsIpns)}`,
+        'error'
+      );
       if (summary.batchCompletionGuard.strict) {
         throw new Error(
           `Batch completeness guard failed: unresolved outputs remain ` +
@@ -1351,6 +1779,7 @@ async function runPostEbayListingsAutomation(baseConfig = {}, hooks = {}) {
 
   emitStepProgress('ebaysandbox_post_import_complete', 100, 'Post-import automation completed.');
   emitInventoryAutoChainLog('Post-import automation completed: Phase4 -> Phase6 -> Phase7.2 -> Phase7.4');
+  compactInventoryAutoChainLogsToSuccessOnly();
   return summary;
 }
 
@@ -1375,6 +1804,107 @@ function loadDashboard() {
 /* ---------------------------
    IPC HANDLERS
 ---------------------------- */
+const getTitleOptimizationActor = async () => {
+  const user = await oauth2Service.getUserInfo('inventory');
+  return String(user?.email || user?.name || 'system').trim() || 'system';
+};
+
+const titleOptimizationSourceFieldsRepository = createTitleOptimizationSourceFieldsRepository({
+  getStored: getTitleOptimizationSourceFields,
+  setStored: saveTitleOptimizationSourceFields,
+  getCredentials: () => {
+    const stored = getInventoryConfig('phase2Config') || {};
+    return {
+      token: String(stored.airtableToken || process.env.AIRTABLE_TOKEN || '').trim(),
+      baseId: String(stored.airtableBaseId || process.env.AIRTABLE_BASE_ID || '').trim()
+    };
+  },
+  listTables: async ({ token, baseId, maxAttempts }) => {
+    const schemaService = new AirtableSchemaService({ token, baseId });
+    return schemaService.listTables({ maxAttempts });
+  },
+  getActor: getTitleOptimizationActor
+});
+registerTitleOptimizationSourceFieldsIpc(ipcMain, titleOptimizationSourceFieldsRepository);
+
+const titleOptimizationSourcePriorityRepository = createTitleOptimizationSourcePriorityRepository({
+  getStored: getTitleOptimizationSourcePriority,
+  setStored: saveTitleOptimizationSourcePriority,
+  getActor: getTitleOptimizationActor
+});
+registerTitleOptimizationSourcePriorityIpc(ipcMain, titleOptimizationSourcePriorityRepository);
+
+const titleOptimizationTerminologyRulesRepository = createTitleOptimizationTerminologyRulesRepository({
+  getStored: getTitleOptimizationTerminologyRules,
+  setStored: saveTitleOptimizationTerminologyRules,
+  getActor: getTitleOptimizationActor
+});
+registerTitleOptimizationTerminologyRulesIpc(ipcMain, titleOptimizationTerminologyRulesRepository);
+
+const titleOptimizationSynonymsRepository = createTitleOptimizationSynonymsRepository({
+  getStored: getTitleOptimizationSynonyms,
+  setStored: saveTitleOptimizationSynonyms,
+  getActor: getTitleOptimizationActor
+});
+registerTitleOptimizationSynonymsIpc(ipcMain, titleOptimizationSynonymsRepository);
+
+const titleOptimizationPrefixRulesRepository = createTitleOptimizationPrefixRulesRepository({
+  getStored: getTitleOptimizationPrefixRules,
+  setStored: saveTitleOptimizationPrefixRules,
+  getActor: getTitleOptimizationActor
+});
+registerTitleOptimizationPrefixRulesIpc(ipcMain, titleOptimizationPrefixRulesRepository);
+
+const titleOptimizationRestrictedTermsRepository = createTitleOptimizationRestrictedTermsRepository({
+  getStored: getTitleOptimizationRestrictedTerms,
+  setStored: saveTitleOptimizationRestrictedTerms,
+  getActor: getTitleOptimizationActor
+});
+registerTitleOptimizationRestrictedTermsIpc(ipcMain, titleOptimizationRestrictedTermsRepository);
+
+const titleOptimizationCategoryRulesRepository = createTitleOptimizationCategoryRulesRepository({
+  getStored: getTitleOptimizationCategoryRules,
+  setStored: saveTitleOptimizationCategoryRules,
+  getActor: getTitleOptimizationActor
+});
+registerTitleOptimizationCategoryRulesIpc(ipcMain, titleOptimizationCategoryRulesRepository);
+
+const titleOptimizationTitleStructuresRepository = createTitleOptimizationTitleStructuresRepository({ getStored: getTitleOptimizationTitleStructures, setStored: saveTitleOptimizationTitleStructures, getActor: getTitleOptimizationActor });
+registerTitleOptimizationTitleStructuresIpc(ipcMain, titleOptimizationTitleStructuresRepository);
+const titleOptimizationFlagReasonsRepository = createTitleOptimizationFlagReasonsRepository({ getStored: getTitleOptimizationFlagReasons, setStored: saveTitleOptimizationFlagReasons, getActor: getTitleOptimizationActor });
+registerTitleOptimizationFlagReasonsIpc(ipcMain, titleOptimizationFlagReasonsRepository);
+registerTitleOptimizationSystemRulesIpc(ipcMain, getTitleOptimizationSystemRules);
+const titleOptimizationOverviewService = createTitleOptimizationOverviewService({
+  'Source Fields': () => titleOptimizationSourceFieldsRepository.load(),
+  'Source Priority': () => titleOptimizationSourcePriorityRepository.load(),
+  'Terminology Rules': () => titleOptimizationTerminologyRulesRepository.load(),
+  'Synonyms': () => titleOptimizationSynonymsRepository.load(),
+  'Prefix Rules': () => titleOptimizationPrefixRulesRepository.load(),
+  'Restricted Terms': () => titleOptimizationRestrictedTermsRepository.load(),
+  'Category Rules': () => titleOptimizationCategoryRulesRepository.load(),
+  'Title Structure': () => titleOptimizationTitleStructuresRepository.load(),
+  'Flag Reasons': () => titleOptimizationFlagReasonsRepository.load(),
+  'System Rules': () => getTitleOptimizationSystemRules()
+});
+registerTitleOptimizationOverviewIpc(ipcMain, titleOptimizationOverviewService);
+
+const titleOptimizationRuntimeConfigService = createTitleOptimizationRuntimeConfigService({
+  sourceFields: () => titleOptimizationSourceFieldsRepository.load(),
+  sourcePriority: () => titleOptimizationSourcePriorityRepository.load(),
+  terminologyRules: () => titleOptimizationTerminologyRulesRepository.load(),
+  synonyms: () => titleOptimizationSynonymsRepository.load(),
+  prefixRules: () => titleOptimizationPrefixRulesRepository.load(),
+  restrictedTerms: () => titleOptimizationRestrictedTermsRepository.load(),
+  categoryRules: () => titleOptimizationCategoryRulesRepository.load(),
+  titleStructures: () => titleOptimizationTitleStructuresRepository.load(),
+  flagReasons: () => titleOptimizationFlagReasonsRepository.load(),
+  systemRules: () => getTitleOptimizationSystemRules()
+});
+
+function loadTitleOptimizationRuntimeSnapshot() {
+  return titleOptimizationRuntimeConfigService.loadSnapshot();
+}
+
 ipcMain.handle('save-db-config', async (_, config) => {
   try {
     saveDbConfig(config);
@@ -2337,6 +2867,7 @@ const {
 } = require('../services/inventoryScheduleService');
 
 setPostPushHook(async payload => {
+  resetInventoryAutoChainLogs('phase1_push_start');
   const phase2Result = await phase2AutoRunService.onPhase1PushSuccess(payload);
   if (phase2Result?.skipped) {
     emitInventoryAutoChainLog(
@@ -2369,7 +2900,160 @@ setPostPushHook(async payload => {
         `ipnsUpdated=${phase3Summary?.ipnsUpdated || 0}, ` +
         `dryRun=${Boolean(phase3Config?.phase3DryRun)})`
     );
-    emitInventoryAutoChainLog('Nightly auto-run chain completed at Phase3 by configuration.');
+
+    const phase4Config = buildPhase4Config({
+      ...stored,
+      sheetId: payload?.spreadsheetId || stored.sheetId || stored.spreadsheetId || '',
+      tabName: payload?.worksheetName || stored.tabName || stored.worksheetName || ''
+    });
+    const hasPhase4MinimumConfig =
+      Boolean(phase4Config?.airtableToken) &&
+      Boolean(phase4Config?.masterBaseId) &&
+      Boolean(phase4Config?.itemSpecificsBaseId) &&
+      Boolean(phase4Config?.sheetId) &&
+      Boolean(phase4Config?.tabName);
+
+    if (!hasPhase4MinimumConfig) {
+      emitInventoryAutoChainLog('Phase4 mirroring skipped after Phase3 success: missing Phase4 config');
+      emitInventoryAutoChainLog('Nightly auto-run chain completed at Phase3 by configuration.');
+      compactInventoryAutoChainLogsToSuccessOnly();
+      return;
+    }
+
+    try {
+      let lastPhase4ProgressLogAt = 0;
+      let lastPhase4ProgressMessage = '';
+      const phase4ProgressBridge = payload => {
+        const progress = payload && typeof payload === 'object' ? payload : {};
+        const message = normalizeText(progress.message) || 'Running Phase4 mirroring...';
+        const stage = normalizeText(progress.stage).toLowerCase();
+        const percentValue = Number(progress.percent);
+        const percentLabel = Number.isFinite(percentValue) ? ` (${Math.round(percentValue)}%)` : '';
+        const logLine = `Phase4 mirroring auto-run${percentLabel}: ${message}`;
+        const now = Date.now();
+        const terminalStage = stage === 'completed' || stage === 'error';
+        if (
+          !terminalStage &&
+          logLine === lastPhase4ProgressMessage &&
+          now - lastPhase4ProgressLogAt < 2000
+        ) {
+          return;
+        }
+        lastPhase4ProgressLogAt = now;
+        lastPhase4ProgressMessage = logLine;
+        emitInventoryAutoChainLog(logLine, terminalStage && stage === 'error' ? 'error' : 'info');
+      };
+
+      const phase4Summary = await runPhase4Mirroring({
+        ...stored,
+        sheetId: phase4Config.sheetId,
+        tabName: phase4Config.tabName,
+        airtableToken: phase4Config.airtableToken,
+        airtableBaseId: phase4Config.masterBaseId,
+        itemSpecificsBaseId: phase4Config.itemSpecificsBaseId,
+        phase4DryRun: phase4Config.dryRun,
+        phase4IncrementalEnabled: phase4Config.incrementalEnabled,
+        authContext: 'inventory'
+      }, phase4ProgressBridge);
+      emitInventoryAutoChainLog(
+        `Phase4 mirroring auto-run completed after Phase3 success ` +
+          `(masterScanned=${phase4Summary?.masterRecordsScanned || 0}, ` +
+          `eligible=${phase4Summary?.masterRecordsEligible || 0}, ` +
+          `created=${phase4Summary?.ipnRowsCreated || 0}, ` +
+          `mpnWritten=${phase4Summary?.manufacturerValuesWritten || 0}, ` +
+          `dryRun=${Boolean(phase4Config?.dryRun)})`
+      );
+
+      const phase4RulesDryRun =
+        typeof stored.phase4RulesDryRun === 'boolean'
+          ? stored.phase4RulesDryRun
+          : parseBoolean(stored.phase4RulesDryRun, false);
+      const phase4RulesTableName = String(
+        stored.phase4RulesTableName ||
+          stored.phase4RulesDriveFile ||
+          process.env.PHASE4_RULES_TABLE ||
+          'ebay Item Specific Rules'
+      ).trim();
+      const phase4GlobalDefaultsTable = String(
+        stored.phase4GlobalDefaultsTable ||
+          process.env.PHASE4_GLOBAL_DEFAULTS_TABLE ||
+          'Fixed Item Specifics (Global Defaults)'
+      ).trim();
+      const hasPhase4ARuntimeConfig =
+        Boolean(phase4RulesTableName) &&
+        Boolean(phase4Config?.airtableToken) &&
+        Boolean(phase4Config?.masterBaseId) &&
+        Boolean(phase4Config?.itemSpecificsBaseId);
+
+      if (!hasPhase4ARuntimeConfig) {
+        emitInventoryAutoChainLog('Phase4A skipped after Phase4 mirroring success: missing Phase4A config');
+        emitInventoryAutoChainLog('Nightly auto-run chain completed at Phase4 by configuration.');
+        compactInventoryAutoChainLogsToSuccessOnly();
+        return;
+      }
+
+      emitInventoryAutoChainLog('Running Phase 4A...');
+      try {
+        let lastPhase4AProgressLogAt = 0;
+        let lastPhase4AProgressMessage = '';
+        const phase4AProgressBridge = payload => {
+          const progress = payload && typeof payload === 'object' ? payload : {};
+          const message = normalizeText(progress.message) || 'Running Phase4A...';
+          const stage = normalizeText(progress.stage).toLowerCase();
+          const percentValue = Number(progress.percent);
+          const percentLabel = Number.isFinite(percentValue) ? ` (${Math.round(percentValue)}%)` : '';
+          const logLine = `Phase4A auto-run${percentLabel}: ${message}`;
+          const now = Date.now();
+          const terminalStage = stage === 'completed' || stage === 'error';
+          if (
+            !terminalStage &&
+            logLine === lastPhase4AProgressMessage &&
+            now - lastPhase4AProgressLogAt < 2000
+          ) {
+            return;
+          }
+          lastPhase4AProgressLogAt = now;
+          lastPhase4AProgressMessage = logLine;
+          emitInventoryAutoChainLog(logLine, terminalStage && stage === 'error' ? 'error' : 'info');
+        };
+
+        const phase4ASummary = await runPhase4RulesPopulate({
+          ...stored,
+          dryRun: phase4RulesDryRun,
+          execute: !phase4RulesDryRun,
+          ruleTypes: ['F'],
+          authContext: 'inventory',
+          rulesTableName: phase4RulesTableName,
+          globalDefaultsTable: phase4GlobalDefaultsTable,
+          // Daily inventory runs should not depend on an eBay listings table.
+          restrictToListingsPrefixIpns: false,
+          phase4SharedMasterRows: null,
+          phase4SharedMasterIpnSet: null
+        }, phase4AProgressBridge);
+        emitInventoryAutoChainLog(
+          `Phase4A auto-run completed after Phase4 mirroring ` +
+            `(planned=${phase4ASummary?.fixedFieldsPlanned || 0}, ` +
+            `updated=${phase4ASummary?.fixedFieldsUpdated || 0}, ` +
+            `skippedFilled=${phase4ASummary?.fixedFieldsSkippedAlreadyFilled || 0}, ` +
+            `rowsInScope=${phase4ASummary?.rowsInListingsScope || 0}, ` +
+            `dryRun=${Boolean(phase4RulesDryRun)})`
+        );
+        emitInventoryAutoChainLog('Nightly auto-run chain completed at Phase4A by configuration.');
+        compactInventoryAutoChainLogsToSuccessOnly();
+      } catch (error) {
+        emitInventoryAutoChainLog(
+          `Phase4A failed after Phase4 mirroring: ${error.message}`,
+          'error'
+        );
+        emitInventoryAutoChainLog('Nightly auto-run chain completed at Phase4 by configuration.');
+      }
+    } catch (error) {
+      emitInventoryAutoChainLog(
+        `Phase4 mirroring failed after Phase3 success: ${error.message}`,
+        'error'
+      );
+      emitInventoryAutoChainLog('Nightly auto-run chain completed at Phase3 by configuration.');
+    }
   } catch (error) {
     emitInventoryAutoChainLog(
       `Phase3 auto-run failed after Phase2 success: ${error.message}`,
@@ -2648,9 +3332,18 @@ ipcMain.handle('phase2-get-config', async () => {
     shipstationApiSecret: stored.shipstationApiSecret || phase3Config.shipstationApiSecret || '',
     shipstationStoreId: Number(phase3Config.shipstationStoreId || PARTSHUNTER_STORE_ID),
     phase3LookbackDays: Number(phase3Config.phase3LookbackDays || 90),
+    phase3PageSize: Number(phase3Config.phase3PageSize || 50),
+    phase3MaxPages: Number(phase3Config.phase3MaxPages || 300),
     phase3DryRun: Boolean(phase3Config.phase3DryRun),
     itemSpecificsBaseId: stored.itemSpecificsBaseId || '',
-    phase4RulesDriveFile: stored.phase4RulesDriveFile || process.env.PHASE4_RULES_DRIVE_FILE || process.env.ITEM_SPECIFIC_RULES_DRIVE_FILE || '',
+    phase4RulesDriveFile:
+      stored.phase4RulesTableName ||
+      process.env.PHASE4_RULES_TABLE ||
+      'ebay Item Specific Rules',
+    phase4RulesTableName:
+      stored.phase4RulesTableName ||
+      process.env.PHASE4_RULES_TABLE ||
+      'ebay Item Specific Rules',
     phase4RulesLogicSheet: stored.phase4RulesLogicSheet || process.env.PHASE4_LOGIC_SHEET || 'Logic',
     phase4GlobalDefaultsTable: stored.phase4GlobalDefaultsTable || process.env.PHASE4_GLOBAL_DEFAULTS_TABLE || 'Fixed Item Specifics (Global Defaults)',
     phase4RulesDryRun:
@@ -2664,10 +3357,9 @@ ipcMain.handle('phase2-get-config', async () => {
     testTableName: '',
     testMaxTables: 0,
     openaiApiKey: stored.openaiApiKey || '',
-    openaiModel: stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano',
+    openaiModel: stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1',
     phase74TitleRulesPrompt: resolvePhase74TitleRulesPrompt(
-      stored.phase74TitleRulesPrompt,
-      process.env.PHASE74_TITLE_RULES_PROMPT
+      stored.phase74TitleRulesPrompt
     ),
     openaiBaseUrl: stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '',
     phase4BClickupOpenStatus:
@@ -2783,10 +3475,12 @@ ipcMain.handle('phase2-get-activity-logs', async () => {
 
 ipcMain.handle('phase2-append-activity-log', async (_, entry = {}) => {
   const logs = getInventoryConfig('phase2ActivityLogs') || [];
+  const at = new Date().toISOString();
   const normalized = {
     time: String(entry.time || new Date().toLocaleTimeString()),
     text: String(entry.text || '').trim(),
-    level: String(entry.level || 'info')
+    level: String(entry.level || 'info'),
+    at
   };
   if (!normalized.text) {
     return { success: false, message: 'Log text is required.' };
@@ -2802,9 +3496,39 @@ ipcMain.handle('phase2-clear-activity-logs', async () => {
   return { success: true };
 });
 
+ipcMain.handle('inventory-auto-chain-get-logs', async () => {
+  return getInventoryConfig('inventoryAutoChainLogs') || [];
+});
+
+ipcMain.handle('inventory-auto-chain-clear-logs', async () => {
+  saveInventoryConfig('inventoryAutoChainLogs', []);
+  return { success: true };
+});
+
 ipcMain.handle('phase2-clear-task-cache', async () => {
   saveInventoryConfig('phase2TaskCache', {});
   return { success: true, message: 'Phase 2 task cache cleared.' };
+});
+
+ipcMain.handle('phase5-get-activity-logs', async () => {
+  return getPhase5ActivityLogs();
+});
+
+ipcMain.handle('phase5-append-activity-log', async (_, entry = {}) => {
+  const saved = appendPhase5ActivityLog(
+    entry.message || entry.text,
+    entry.type || entry.level,
+    entry.source || 'phase5_ui'
+  );
+  if (!saved) {
+    return { success: false, message: 'Log message is required.' };
+  }
+  return { success: true, entry: saved };
+});
+
+ipcMain.handle('phase5-clear-activity-logs', async () => {
+  clearPhase5ActivityLogs('manual_clear');
+  return { success: true };
 });
 
 ipcMain.handle('phase2-writeback-start', async (_, options = {}) => {
@@ -2985,7 +3709,7 @@ ipcMain.handle('phase2-run', async (event, options = {}) => {
       ...options
     };
 
-    const summary = await runPhase2(runOptions, progress => {
+    const summary = await runPhase2(runOptionsBase, progress => {
       event.sender.send('phase2-progress', progress);
     });
 
@@ -3023,6 +3747,8 @@ ipcMain.handle('phase3:get-config', async () => {
     shipstationApiSecret: stored.shipstationApiSecret || merged.shipstationApiSecret || '',
     shipstationStoreId: Number(merged.shipstationStoreId || PARTSHUNTER_STORE_ID),
     phase3LookbackDays: Number(merged.phase3LookbackDays || 90),
+    phase3PageSize: Number(merged.phase3PageSize || 50),
+    phase3MaxPages: Number(merged.phase3MaxPages || 300),
     phase3DryRun: Boolean(merged.phase3DryRun)
   };
 });
@@ -3107,15 +3833,52 @@ ipcMain.handle('phase4:run', async (event, options = {}) => {
   }
 });
 
+
+ipcMain.handle('phase4:backfill-ebay-item-specifics-urls', async (event, options = {}) => {
+  try {
+    const stored = getInventoryConfig('phase2Config') || {};
+    const runOptions = {
+      ...stored,
+      ...options
+    };
+
+    const summary = await backfillEbayItemSpecificsUrls(runOptions, progress => {
+      event.sender.send('phase4:progress', progress);
+    });
+
+    return {
+      success: true,
+      summary
+    };
+  } catch (error) {
+    const message = formatDetailedErrorMessage(error);
+    event.sender.send('phase4:progress', {
+      stage: 'error',
+      percent: 100,
+      counts: null,
+      message
+    });
+
+    return {
+      success: false,
+      message
+    };
+  }
+});
 ipcMain.handle('phase4rules:get-config', async () => {
   const stored = getInventoryConfig('phase2Config') || {};
   return {
+    rulesTableName:
+      String(
+        stored.phase4RulesTableName ||
+          process.env.PHASE4_RULES_TABLE ||
+          'ebay Item Specific Rules'
+      ).trim(),
     rulesDriveFile:
       String(
-        stored.phase4RulesDriveFile ||
-          process.env.PHASE4_RULES_DRIVE_FILE ||
-          process.env.ITEM_SPECIFIC_RULES_DRIVE_FILE ||
-          ''
+        stored.phase4RulesTableName ||
+          process.env.PHASE4_RULES_TABLE ||
+          'ebay Item Specific Rules'
       ).trim(),
     globalDefaultsTable:
       String(
@@ -3148,13 +3911,12 @@ ipcMain.handle('phase4rules:run', async (event, options = {}) => {
       execute: !dryRun,
       ruleTypes: ['F'],
       authContext: 'inventory',
-      rulesDriveFile:
+      rulesTableName:
         String(
-          options.phase4RulesDriveFile ||
-            stored.phase4RulesDriveFile ||
-            process.env.PHASE4_RULES_DRIVE_FILE ||
-            process.env.ITEM_SPECIFIC_RULES_DRIVE_FILE ||
-            ''
+          options.phase4RulesTableName ||
+          stored.phase4RulesTableName ||
+          process.env.PHASE4_RULES_TABLE ||
+          'ebay Item Specific Rules'
         ).trim(),
       globalDefaultsTable: String(
         options.phase4GlobalDefaultsTable ||
@@ -3193,10 +3955,15 @@ ipcMain.handle('phase4blite:get-config', async () => {
   return {
     rulesDriveFile:
       String(
-        stored.phase4RulesDriveFile ||
-          process.env.PHASE4_RULES_DRIVE_FILE ||
-          process.env.ITEM_SPECIFIC_RULES_DRIVE_FILE ||
-          ''
+        stored.phase4RulesTableName ||
+          process.env.PHASE4_RULES_TABLE ||
+          'ebay Item Specific Rules'
+      ).trim(),
+    rulesTableName:
+      String(
+        stored.phase4RulesTableName ||
+          process.env.PHASE4_RULES_TABLE ||
+          'ebay Item Specific Rules'
       ).trim(),
     logicSheetName: String(stored.phase4RulesLogicSheet || process.env.PHASE4_LOGIC_SHEET || 'Logic').trim(),
     dryRun:
@@ -3208,7 +3975,7 @@ ipcMain.handle('phase4blite:get-config', async () => {
     testIpn: String(stored.phase4BTestIpn || process.env.PHASE4B_TEST_IPN || '').trim(),
     testMaxTables: 0,
     openaiApiKey: String(stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
     openaiBaseUrl: String(stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
     clickupListName: String(stored.phase4BClickupListName || '').trim(),
     clickupListId: String(
@@ -3251,7 +4018,7 @@ ipcMain.handle('phase4blite:run', async (event, options = {}) => {
       phase4BTestIpn: String(options.phase4BTestIpn || stored.phase4BTestIpn || process.env.PHASE4B_TEST_IPN || '').trim(),
       testMaxTables: 0,
       openaiApiKey: String(options.openaiApiKey || stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-      openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+      openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
       openaiBaseUrl: String(options.openaiBaseUrl || stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
       phase4BClickupListName: String(
         options.phase4BClickupListName || stored.phase4BClickupListName || ''
@@ -3299,10 +4066,15 @@ ipcMain.handle('phase4cmf:get-config', async () => {
   return {
     rulesDriveFile:
       String(
-        stored.phase4RulesDriveFile ||
-          process.env.PHASE4_RULES_DRIVE_FILE ||
-          process.env.ITEM_SPECIFIC_RULES_DRIVE_FILE ||
-          ''
+        stored.phase4RulesTableName ||
+          process.env.PHASE4_RULES_TABLE ||
+          'ebay Item Specific Rules'
+      ).trim(),
+    rulesTableName:
+      String(
+        stored.phase4RulesTableName ||
+          process.env.PHASE4_RULES_TABLE ||
+          'ebay Item Specific Rules'
       ).trim(),
     logicSheetName: String(stored.phase4RulesLogicSheet || process.env.PHASE4_LOGIC_SHEET || 'Logic').trim(),
     dryRun:
@@ -3408,10 +4180,15 @@ ipcMain.handle('phase4d:get-config', async () => {
   return {
     rulesDriveFile:
       String(
-        stored.phase4RulesDriveFile ||
-          process.env.PHASE4_RULES_DRIVE_FILE ||
-          process.env.ITEM_SPECIFIC_RULES_DRIVE_FILE ||
-          ''
+        stored.phase4RulesTableName ||
+          process.env.PHASE4_RULES_TABLE ||
+          'ebay Item Specific Rules'
+      ).trim(),
+    rulesTableName:
+      String(
+        stored.phase4RulesTableName ||
+          process.env.PHASE4_RULES_TABLE ||
+          'ebay Item Specific Rules'
       ).trim(),
     logicSheetName: String(stored.phase4RulesLogicSheet || process.env.PHASE4_LOGIC_SHEET || 'Logic').trim(),
     dryRun:
@@ -3424,7 +4201,7 @@ ipcMain.handle('phase4d:get-config', async () => {
       DEFAULT_EBAY_LISTINGS_TABLE
     ),
     testIpn: String(stored.phase4DTestIpn || process.env.PHASE4D_TEST_IPN || '').trim(),
-    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
     authContext: 'inventory'
   };
 });
@@ -3469,7 +4246,7 @@ ipcMain.handle('phase4d:run', async (event, options = {}) => {
       testTableName: '',
       testMaxTables: 0,
       openaiApiKey: String(options.openaiApiKey || stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-      openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+      openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
       openaiBaseUrl: String(options.openaiBaseUrl || stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim()
     };
 
@@ -3674,7 +4451,7 @@ ipcMain.handle('phase4pipeline:run', async (event, options = {}) => {
         testTableName: '',
         testMaxTables: 0,
         openaiApiKey: String(options.openaiApiKey || stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-        openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+        openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
         openaiBaseUrl: String(options.openaiBaseUrl || stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
         phase4BClickupListName: String(
           options.phase4BClickupListName || stored.phase4BClickupListName || ''
@@ -3793,7 +4570,7 @@ ipcMain.handle('phase4pipeline:run', async (event, options = {}) => {
         ),
         phase4DTestIpn: String(options.phase4DTestIpn || stored.phase4DTestIpn || process.env.PHASE4D_TEST_IPN || '').trim(),
         openaiApiKey: String(options.openaiApiKey || stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-        openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+        openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
         openaiBaseUrl: String(options.openaiBaseUrl || stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
         phase4SharedMasterRows: sharedMasterContext?.masterRows,
         phase4SharedMasterByIpn: sharedMasterContext?.masterByIpn
@@ -3845,7 +4622,7 @@ ipcMain.handle('phase6:get-config', async () => {
       DEFAULT_EBAY_LISTINGS_TABLE
     ),
     masterTableName: String(stored.airtableMasterTable || process.env.AIRTABLE_MASTER_TABLE || 'Master Parts Table').trim(),
-    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
     promptCacheEnabled:
       String(stored.phase6PromptCacheEnabled ?? process.env.PHASE6_PROMPT_CACHE_ENABLED ?? 'true').trim().toLowerCase() !==
       'false',
@@ -3874,7 +4651,7 @@ ipcMain.handle('phase6:run', async (event, options = {}) => {
         options.airtableMasterTable || stored.airtableMasterTable || process.env.AIRTABLE_MASTER_TABLE || 'Master Parts Table'
       ).trim(),
       openaiApiKey: String(options.openaiApiKey || stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-      openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+      openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
       openaiBaseUrl: String(options.openaiBaseUrl || stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
       phase6PromptCacheEnabled:
         String(options.phase6PromptCacheEnabled ?? stored.phase6PromptCacheEnabled ?? process.env.PHASE6_PROMPT_CACHE_ENABLED ?? 'true')
@@ -4005,7 +4782,7 @@ ipcMain.handle('phase74:get-config', async () => {
       DEFAULT_EBAY_LISTINGS_TABLE
     ),
     masterTableName: String(stored.airtableMasterTable || process.env.AIRTABLE_MASTER_TABLE || 'Master Parts Table').trim(),
-    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+    openaiModel: String(stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
     promptCacheEnabled:
       String(stored.phase74PromptCacheEnabled ?? process.env.PHASE74_PROMPT_CACHE_ENABLED ?? 'true').trim().toLowerCase() !==
       'false',
@@ -4013,8 +4790,7 @@ ipcMain.handle('phase74:get-config', async () => {
       stored.phase74PromptCacheKey || process.env.PHASE74_PROMPT_CACHE_KEY || process.env.OPENAI_PROMPT_CACHE_KEY || 'phase74_title_description_v1'
     ).trim(),
     titleRulesPrompt: resolvePhase74TitleRulesPrompt(
-      stored.phase74TitleRulesPrompt,
-      process.env.PHASE74_TITLE_RULES_PROMPT
+      stored.phase74TitleRulesPrompt
     ),
     testIpns: String(stored.phase74TestIpns || process.env.PHASE74_TEST_IPNS || '').trim(),
     maxListings: Number(stored.phase74MaxListings || process.env.PHASE74_MAX_LISTINGS || 0) || 0,
@@ -4040,11 +4816,10 @@ ipcMain.handle('phase74:run', async (event, options = {}) => {
         options.airtableMasterTable || stored.airtableMasterTable || process.env.AIRTABLE_MASTER_TABLE || 'Master Parts Table'
       ).trim(),
       openaiApiKey: String(options.openaiApiKey || stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-      openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+      openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
       phase74TitleRulesPrompt: resolvePhase74TitleRulesPrompt(
         options.phase74TitleRulesPrompt,
-        stored.phase74TitleRulesPrompt,
-        process.env.PHASE74_TITLE_RULES_PROMPT
+        stored.phase74TitleRulesPrompt
       ),
       openaiBaseUrl: String(options.openaiBaseUrl || stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
       phase74PromptCacheEnabled:
@@ -4064,6 +4839,7 @@ ipcMain.handle('phase74:run', async (event, options = {}) => {
       phase74MaxListings: Number(
         options.phase74MaxListings || stored.phase74MaxListings || process.env.PHASE74_MAX_LISTINGS || 0
       ) || 0,
+      titleOptimizationRuntimeLoadSnapshot: loadTitleOptimizationRuntimeSnapshot,
       sampleLimit: Number(options.sampleLimit || stored.phase74SampleLimit || process.env.PHASE74_SAMPLE_LIMIT || 20) || 20
     };
     const runOptions = await attachPhase5PublishedState(runOptionsBase, 'phase74:run');
@@ -4303,25 +5079,13 @@ ipcMain.handle('phase5:getBatchListings', async (_, options = {}) => {
       ...options
     };
     const result = await getBatchListings(runOptions);
-    const allListings = Array.isArray(result?.listings) ? result.listings : [];
-    const parsedPageSize = Number(options.pageSize);
-    const pageSize = Math.max(
-      1,
-      Math.min(500, Number.isFinite(parsedPageSize) ? parsedPageSize : allListings.length || 200)
-    );
-    const parsedCursor = Number.parseInt(String(options.cursor || '0'), 10);
-    const start = Number.isFinite(parsedCursor) && parsedCursor > 0 ? parsedCursor : 0;
-    const end = Math.min(allListings.length, start + pageSize);
-    const listings = allListings.slice(start, end);
-    const hasMore = end < allListings.length;
-
     return {
       success: true,
       ...result,
-      total: Number(result?.total || allListings.length) || allListings.length,
-      listings,
-      hasMore,
-      nextCursor: hasMore ? String(end) : ''
+      total: Number(result?.total || 0) || 0,
+      listings: Array.isArray(result?.listings) ? result.listings : [],
+      hasMore: result?.hasMore === true,
+      nextCursor: result?.nextCursor || ''
     };
   } catch (error) {
     return {
@@ -4333,6 +5097,219 @@ ipcMain.handle('phase5:getBatchListings', async (_, options = {}) => {
       nextCursor: ''
     };
   }
+});
+
+ipcMain.handle('phase5:openExternal', async (_, url = '') => {
+  const target = String(url || '').trim();
+  if (!/^https?:\/\//i.test(target)) {
+    return { success: false, message: 'Only http/https external links are allowed.' };
+  }
+  await shell.openExternal(target);
+  return { success: true };
+});
+
+ipcMain.handle('quickbooks-automation:get-overview', async (_, payload = {}) => {
+  try {
+    return await getQuickBooksAutomationOverview({
+      airtableToken: resolveQuickBooksAirtableToken(),
+      auditBaseId: process.env.QUICKBOOKS_AUDIT_BASE_ID || '',
+      stagingBaseId: process.env.QUICKBOOKS_STAGING_BASE_ID || '',
+      includeProcessingBreakdown: false,
+      selectedRunRecordId: normalizeText(payload.selectedRunRecordId),
+      selectedRunId: normalizeText(payload.selectedRunId)
+    });
+  } catch (error) {
+    return {
+      success: false,
+      message: error?.message || 'QuickBooks Automation overview failed to load.',
+      overview: null,
+      warnings: []
+    };
+  }
+});
+
+ipcMain.handle('quickbooks-automation:get-processing-breakdown', async (_, payload = {}) => {
+  try {
+    const runId = normalizeText(payload.runId);
+    if (!runId) {
+      return {
+        success: false,
+        message: 'Run ID is required to load transaction results.',
+        processingBreakdown: null
+      };
+    }
+    const auditService = new AirtableService({
+      token: resolveQuickBooksAirtableToken(),
+      baseId: process.env.QUICKBOOKS_AUDIT_BASE_ID || QUICKBOOKS_AUDIT_BASE_ID
+    });
+    const processingBreakdown = await getProcessingBreakdownForRun(auditService, runId, {
+      source: 'Progressive Overview Load'
+    });
+    return {
+      success: true,
+      processingBreakdown
+    };
+  } catch (error) {
+    return {
+      success: false,
+      message: error?.message || 'Unable to load transaction results.',
+      processingBreakdown: null
+    };
+  }
+});
+
+ipcMain.handle('quickbooks-automation:get-notification-owner', async (_, payload = {}) => {
+  try {
+    const owner = await getQuickBooksNotificationOwner({
+      airtableToken: resolveQuickBooksAirtableToken(),
+      stagingBaseId: process.env.QUICKBOOKS_STAGING_BASE_ID || '',
+      environment: resolveQuickBooksEnvironment(payload.environment)
+    });
+    return { success: true, owner };
+  } catch (error) {
+    return {
+      success: false,
+      message: error?.message || 'Unable to load notification owner configuration.',
+      owner: null
+    };
+  }
+});
+
+ipcMain.handle('quickbooks-automation:search-clickup-users', async (_, payload = {}) => {
+  try {
+    const users = await getQuickBooksClickUpMembers(Boolean(payload.forceRefresh));
+    return {
+      success: true,
+      users: filterClickUpUsers(users, payload.searchTerm)
+    };
+  } catch (error) {
+    return {
+      success: false,
+      message: error?.message || 'Unable to load ClickUp users.',
+      users: []
+    };
+  }
+});
+
+ipcMain.handle('quickbooks-automation:save-notification-owner', async (_, payload = {}) => {
+  try {
+    const owners = Array.isArray(payload.owners)
+      ? payload.owners
+          .map(owner => ({
+            ownerName: normalizeText(owner?.ownerName),
+            ownerClickUpId: normalizeText(owner?.ownerClickUpId)
+          }))
+          .filter(owner => owner.ownerName && owner.ownerClickUpId)
+      : [];
+    const fallbackOwnerClickUpId = normalizeText(payload.ownerClickUpId);
+    const fallbackOwnerName = normalizeText(payload.ownerName);
+    const selectedOwners = owners.length > 0
+      ? owners
+      : fallbackOwnerName && fallbackOwnerClickUpId
+        ? [{ ownerName: fallbackOwnerName, ownerClickUpId: fallbackOwnerClickUpId }]
+        : [];
+
+    if (selectedOwners.length === 0) {
+      return { success: false, message: 'Select at least one ClickUp user before saving.', owner: null };
+    }
+
+    const users = await getQuickBooksClickUpMembers(false);
+    const matchedOwners = [];
+    for (const selectedOwner of selectedOwners) {
+      const matchedUser = users.find(user => String(user.id) === selectedOwner.ownerClickUpId);
+      if (!matchedUser || normalizeText(matchedUser.name) !== selectedOwner.ownerName) {
+        return {
+          success: false,
+          message: 'One or more selected owners no longer match ClickUp workspace members.',
+          owner: null
+        };
+      }
+      if (!matchedOwners.some(owner => owner.ownerClickUpId === String(matchedUser.id))) {
+        matchedOwners.push({
+          ownerName: matchedUser.name,
+          ownerClickUpId: String(matchedUser.id)
+        });
+      }
+    }
+
+    const owner = await updateQuickBooksNotificationOwner({
+      airtableToken: resolveQuickBooksAirtableToken(),
+      stagingBaseId: process.env.QUICKBOOKS_STAGING_BASE_ID || '',
+      environment: resolveQuickBooksEnvironment(payload.environment),
+      ownerName: matchedOwners.map(item => item.ownerName).join(', '),
+      ownerClickUpId: matchedOwners.map(item => item.ownerClickUpId).join(', ')
+    });
+    return {
+      success: true,
+      message: 'Notification owner updated successfully.',
+      owner
+    };
+  } catch (error) {
+    return {
+      success: false,
+      message: error?.message || 'Unable to save notification owner configuration.',
+      owner: null
+    };
+  }
+});
+
+ipcMain.handle('quickbooks-automation:get-schedule-status', async () => {
+  try {
+    return {
+      success: true,
+      status: quickBooksAutomationScheduler.getStatus()
+    };
+  } catch (error) {
+    return {
+      success: false,
+      message: error?.message || 'Failed to load QuickBooks automation settings.',
+      status: null
+    };
+  }
+});
+
+ipcMain.handle('quickbooks-automation:save-schedule-settings', async (_, payload = {}) => {
+  try {
+    const status = quickBooksAutomationScheduler.updateSettings(payload);
+    return {
+      success: true,
+      message: 'QuickBooks automation settings saved.',
+      status
+    };
+  } catch (error) {
+    return {
+      success: false,
+      message: error?.message || 'Failed to save QuickBooks automation settings.',
+      status: quickBooksAutomationScheduler.getStatus()
+    };
+  }
+});
+
+ipcMain.handle('quickbooks-automation:run-now', async (_, payload = {}) => {
+  try {
+    const result = quickBooksAutomationScheduler.runNowInBackground(normalizeText(payload.workflowKey) || 'main');
+    return {
+      success: true,
+      message: result?.message || 'QuickBooks automation Run Now started.',
+      result,
+      status: quickBooksAutomationScheduler.getStatus()
+    };
+  } catch (error) {
+    return {
+      success: false,
+      message: error?.message || 'QuickBooks automation Run Now failed.',
+      status: quickBooksAutomationScheduler.getStatus()
+    };
+  }
+});
+
+ipcMain.handle('quickbooks-automation:open-external', async (_, url = '') => {
+  const target = String(url || '').trim();
+  if (!/^https?:\/\//i.test(target)) {
+    return { success: false, message: 'Only http/https external links are allowed.' };
+  }
+  await shell.openExternal(target);
+  return { success: true };
 });
 
 ipcMain.handle('phase5:setBatchStatus', async (_, options = {}) => {
@@ -4376,12 +5353,35 @@ ipcMain.handle('phase5:createBatchFromListings', async (_, options = {}) => {
 });
 
 ipcMain.handle('phase5:publishApproved', async (event, options = {}) => {
+  let acquiredEbayAutomationLockKey = '';
+  let acquiredEbayAutomationLockLabel = '';
+  let completedEbayAutomation = false;
   try {
     const stored = getInventoryConfig('phase2Config') || {};
     const phase5Mode = String(options.phase5Mode || stored.phase5Mode || 'A').trim().toUpperCase() === 'B' ? 'B' : 'A';
     if (phase5Mode === 'B') {
       throw new Error('Phase 5 Option B is scheduled auto-push. Use Start Auto-Push or Run Auto-Push Now.');
     }
+    const lockLabel = 'Publish approved items';
+    const lock = acquireEbayAutomationLock('phase5:publishApproved', lockLabel);
+    if (!lock.acquired) {
+      emitPhase5Progress(event.sender, {
+        stage: 'error',
+        percent: 100,
+        counts: null,
+        message: lock.message
+      });
+      return {
+        success: false,
+        skipped: true,
+        reason: 'ebay_automation_already_running',
+        message: lock.message,
+        lock: lock.status
+      };
+    }
+    acquiredEbayAutomationLockKey = 'phase5:publishApproved';
+    acquiredEbayAutomationLockLabel = lockLabel;
+    emitPhase5ActivityLog(event.sender, `${lockLabel} started.`, '', 'ebay_automation_lock');
     stopPhase5AutoPushSchedule();
     const runOptionsBase = {
       ...stored,
@@ -4407,7 +5407,7 @@ ipcMain.handle('phase5:publishApproved', async (event, options = {}) => {
     };
     const runOptions = await attachPhase5PublishedState(runOptionsBase, 'phase5:publishApproved');
 
-    event.sender.send('phase5:progress', {
+    emitPhase5Progress(event.sender, {
       stage: 'phase5_load_schema',
       percent: 1,
       counts: null,
@@ -4415,7 +5415,7 @@ ipcMain.handle('phase5:publishApproved', async (event, options = {}) => {
     });
 
     const summary = await runPhase5PublishApproved(runOptions, progress => {
-      event.sender.send('phase5:progress', progress);
+      emitPhase5Progress(event.sender, progress);
     });
 
     const merged = {
@@ -4436,13 +5436,14 @@ ipcMain.handle('phase5:publishApproved', async (event, options = {}) => {
     };
     saveInventoryConfig('phase2Config', stripPhase5LocalPublishedCache(merged));
 
+    completedEbayAutomation = true;
     return {
       success: true,
       summary
     };
   } catch (error) {
     const message = formatDetailedErrorMessage(error);
-    event.sender.send('phase5:progress', {
+    emitPhase5Progress(event.sender, {
       stage: 'error',
       percent: 100,
       counts: null,
@@ -4452,6 +5453,18 @@ ipcMain.handle('phase5:publishApproved', async (event, options = {}) => {
       success: false,
       message
     };
+  } finally {
+    if (acquiredEbayAutomationLockKey) {
+      releaseEbayAutomationLock(acquiredEbayAutomationLockKey);
+      emitPhase5ActivityLog(
+        event.sender,
+        completedEbayAutomation
+          ? `${acquiredEbayAutomationLockLabel || 'eBay automation'} finished.`
+          : `${acquiredEbayAutomationLockLabel || 'eBay automation'} stopped after error.`,
+        completedEbayAutomation ? 'success' : 'error',
+        'ebay_automation_lock'
+      );
+    }
   }
 });
 
@@ -4553,49 +5566,46 @@ ipcMain.handle('phase5:startAutoPush', async (event, options = {}) => {
     };
     const runOptions = await attachPhase5PublishedState(runOptionsBase, 'phase5:startAutoPush');
 
-    const execute = async ({ trigger }) => {
-      try {
-        if (event?.sender && !event.sender.isDestroyed()) {
-          event.sender.send('phase5:progress', {
-            stage: 'phase5_publish',
-            percent: 1,
-            counts: null,
-            message: `Phase 5 Option B tick started (${trigger}).`
-          });
-        }
-      } catch (_) {}
-      const runOptionsForTick = await attachPhase5PublishedState(runOptionsBase, 'phase5:startAutoPush:tick');
-      const summary = await runPhase5PublishApproved(runOptionsForTick, progress => {
-        try {
-          if (event?.sender && !event.sender.isDestroyed()) {
-            event.sender.send('phase5:progress', progress);
-          }
-        } catch (_) {}
-      });
-      const merged = {
-        ...stored,
-        ...options,
-        phase5Mode: 'B',
-        phase5AutoPushEnabled: true,
-        phase5AutoPushCron: runOptionsBase.phase5AutoPushCron,
-        phase5AutoPushTimezone: runOptionsBase.phase5AutoPushTimezone,
-        phase5AutoPushEligibilityFieldName: runOptionsBase.phase5AutoPushEligibilityFieldName,
-        phase5AutoPushEligibilityValues: runOptionsBase.phase5AutoPushEligibilityValues,
-        phase5EbayEnvironment: runOptionsBase.phase5EbayEnvironment,
-        phase5EbayClientId: runOptionsBase.phase5EbayClientId,
-        phase5EbayDevId: runOptionsBase.phase5EbayDevId,
-        phase5EbayClientSecret: runOptionsBase.phase5EbayClientSecret,
-        phase5EbayRuName: runOptionsBase.phase5EbayRuName,
-        phase5ListingsTable: runOptionsBase.phase5ListingsTable,
-        phase5ApprovalFieldName: runOptionsBase.phase5ApprovalFieldName,
-        phase5GroupFieldName: runOptionsBase.phase5GroupFieldName,
-        phase5GroupValue: runOptionsBase.phase5GroupValue,
-        phase5SchemaCsvPath: runOptionsBase.phase5SchemaCsvPath,
-        phase5AutoPushActive: true
-      };
-      saveInventoryConfig('phase2Config', stripPhase5LocalPublishedCache(merged));
-      return { success: true, summary };
-    };
+    const execute = async ({ trigger }) => withEbayAutomationLock(
+      'phase5:autoPushTick',
+      'Scheduled publish approved items',
+      event?.sender || null,
+      async () => {
+        emitPhase5Progress(event?.sender || null, {
+          stage: 'phase5_publish',
+          percent: 1,
+          counts: null,
+          message: `Phase 5 Option B tick started (${trigger}).`
+        });
+        const runOptionsForTick = await attachPhase5PublishedState(runOptionsBase, 'phase5:startAutoPush:tick');
+        const summary = await runPhase5PublishApproved(runOptionsForTick, progress => {
+          emitPhase5Progress(event?.sender || null, progress);
+        });
+        const merged = {
+          ...stored,
+          ...options,
+          phase5Mode: 'B',
+          phase5AutoPushEnabled: true,
+          phase5AutoPushCron: runOptionsBase.phase5AutoPushCron,
+          phase5AutoPushTimezone: runOptionsBase.phase5AutoPushTimezone,
+          phase5AutoPushEligibilityFieldName: runOptionsBase.phase5AutoPushEligibilityFieldName,
+          phase5AutoPushEligibilityValues: runOptionsBase.phase5AutoPushEligibilityValues,
+          phase5EbayEnvironment: runOptionsBase.phase5EbayEnvironment,
+          phase5EbayClientId: runOptionsBase.phase5EbayClientId,
+          phase5EbayDevId: runOptionsBase.phase5EbayDevId,
+          phase5EbayClientSecret: runOptionsBase.phase5EbayClientSecret,
+          phase5EbayRuName: runOptionsBase.phase5EbayRuName,
+          phase5ListingsTable: runOptionsBase.phase5ListingsTable,
+          phase5ApprovalFieldName: runOptionsBase.phase5ApprovalFieldName,
+          phase5GroupFieldName: runOptionsBase.phase5GroupFieldName,
+          phase5GroupValue: runOptionsBase.phase5GroupValue,
+          phase5SchemaCsvPath: runOptionsBase.phase5SchemaCsvPath,
+          phase5AutoPushActive: true
+        };
+        saveInventoryConfig('phase2Config', stripPhase5LocalPublishedCache(merged));
+        return { success: true, summary };
+      }
+    );
 
     const status = startPhase5AutoPushSchedule(
       {
@@ -4685,6 +5695,29 @@ ipcMain.handle('phase5:testEbayCredentials', async (_, options = {}) => {
   }
 });
 
+ipcMain.handle('phase5:resyncEbayCredentials', async () => {
+  try {
+    const stored = getInventoryConfig('phase2Config') || {};
+    return await resyncProductionEbayCredentialsFromAirtable({
+      currentConfig: stored,
+      saveConfig: nextConfig => {
+        saveInventoryConfig('phase2Config', stripPhase5LocalPublishedCache(nextConfig));
+      }
+    });
+  } catch (error) {
+    const message =
+      error?.response?.data?.error?.message ||
+      error?.response?.data?.error ||
+      error?.message ||
+      'Failed to resync eBay credentials.';
+    return {
+      success: false,
+      updated: false,
+      message: `Failed to resync eBay credentials: ${message}`
+    };
+  }
+});
+
 ipcMain.handle('phase5:runAutoPushNow', async (event, options = {}) => {
   try {
     const stored = getInventoryConfig('phase2Config') || {};
@@ -4719,23 +5752,28 @@ ipcMain.handle('phase5:runAutoPushNow', async (event, options = {}) => {
     };
     const runOptions = await attachPhase5PublishedState(runOptionsBase, 'phase5:runAutoPushNow');
 
-    const result = await runPhase5AutoPushNow(async () => {
-      const summary = await runPhase5PublishApproved(runOptions, progress => {
-        event.sender.send('phase5:progress', progress);
-      });
-      saveInventoryConfig('phase2Config', stripPhase5LocalPublishedCache({
-        ...stored,
-        ...options,
-        phase5Mode: 'B',
-        phase5AutoPushEnabled: true,
-        phase5EbayEnvironment: runOptions.phase5EbayEnvironment,
-        phase5EbayClientId: runOptions.phase5EbayClientId,
-        phase5EbayDevId: runOptions.phase5EbayDevId,
-        phase5EbayClientSecret: runOptions.phase5EbayClientSecret,
-        phase5EbayRuName: runOptions.phase5EbayRuName
-      }));
-      return { success: true, summary };
-    });
+    const result = await runPhase5AutoPushNow(async () => withEbayAutomationLock(
+      'phase5:runAutoPushNow',
+      'Publish approved items',
+      event.sender,
+      async () => {
+        const summary = await runPhase5PublishApproved(runOptions, progress => {
+          emitPhase5Progress(event.sender, progress);
+        });
+        saveInventoryConfig('phase2Config', stripPhase5LocalPublishedCache({
+          ...stored,
+          ...options,
+          phase5Mode: 'B',
+          phase5AutoPushEnabled: true,
+          phase5EbayEnvironment: runOptions.phase5EbayEnvironment,
+          phase5EbayClientId: runOptions.phase5EbayClientId,
+          phase5EbayDevId: runOptions.phase5EbayDevId,
+          phase5EbayClientSecret: runOptions.phase5EbayClientSecret,
+          phase5EbayRuName: runOptions.phase5EbayRuName
+        }));
+        return { success: true, summary };
+      }
+    ));
 
     return {
       success: !!result?.success,
@@ -4853,7 +5891,7 @@ ipcMain.handle('phase4combined:run', async (event, options = {}) => {
       testTableName: '',
       testMaxTables: 0,
       openaiApiKey: String(options.openaiApiKey || stored.openaiApiKey || process.env.OPENAI_API_KEY || '').trim(),
-      openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.4-nano').trim(),
+      openaiModel: String(options.openaiModel || stored.openaiModel || process.env.OPENAI_MODEL || 'gpt-5.1').trim(),
       openaiBaseUrl: String(options.openaiBaseUrl || stored.openaiBaseUrl || process.env.OPENAI_BASE_URL || '').trim(),
       phase4BClickupListName: String(
         options.phase4BClickupListName || stored.phase4BClickupListName || ''
@@ -4997,11 +6035,335 @@ ipcMain.handle('ebaysandbox:get-config', async () => {
     dryRun:
       typeof stored.ebaySandboxDryRun === 'boolean'
         ? stored.ebaySandboxDryRun
-        : true
+        : true,
+    ebayListingsAutomation: {
+      statuses: getAllEbayListingsScheduleStatuses(),
+      productionToSandboxTime: String(stored.ebayListingsProductionToSandboxTime || '01:00').trim(),
+      sandboxToAirtableTime: String(stored.ebayListingsSandboxToAirtableTime || '03:00').trim(),
+      timezone: String(stored.ebayListingsScheduleTimezone || '').trim()
+    }
   };
 });
 
+const EBAY_LISTINGS_SCHEDULES = {
+  production_to_sandbox: {
+    environment: 'production',
+    label: 'Production to Sandbox',
+    activeKey: 'ebayListingsProductionToSandboxActive',
+    timeKey: 'ebayListingsProductionToSandboxTime',
+    cronKey: 'ebayListingsProductionToSandboxCron'
+  },
+  sandbox_to_airtable: {
+    environment: 'sandbox',
+    label: 'Sandbox to Airtable',
+    activeKey: 'ebayListingsSandboxToAirtableActive',
+    timeKey: 'ebayListingsSandboxToAirtableTime',
+    cronKey: 'ebayListingsSandboxToAirtableCron'
+  }
+};
+
+function normalizeEbayListingsScheduleKey(value = '') {
+  const key = String(value || '').trim().toLowerCase();
+  return EBAY_LISTINGS_SCHEDULES[key] ? key : '';
+}
+
+function buildDailyCronFromTime(value = '') {
+  const text = String(value || '').trim();
+  const match = text.match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) throw new Error(`Invalid schedule time '${text}'. Use HH:MM.`);
+  const hour = Number(match[1]);
+  const minute = Number(match[2]);
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23 || !Number.isInteger(minute) || minute < 0 || minute > 59) {
+    throw new Error(`Invalid schedule time '${text}'. Use HH:MM.`);
+  }
+  return `${minute} ${hour} * * *`;
+}
+
+function applyEbayCredentialSetForEnvironment(config = {}, environment = 'sandbox') {
+  const targetEnvironment = normalizeEbayEnvironment(environment);
+  const phase5EbayCredentialSets = getEbayCredentialSets({
+    ...config,
+    phase5EbayEnvironment: targetEnvironment
+  });
+  const activeCredentials = phase5EbayCredentialSets[targetEnvironment] || normalizeEbayCredentialSet({});
+  return {
+    ...config,
+    phase5EbayEnvironment: targetEnvironment,
+    phase5EbayCredentialSets,
+    phase5EbayClientId: activeCredentials.phase5EbayClientId,
+    phase5EbayDevId: activeCredentials.phase5EbayDevId,
+    phase5EbayClientSecret: activeCredentials.phase5EbayClientSecret,
+    phase5EbayRuName: activeCredentials.phase5EbayRuName,
+    phase5EbayRefreshToken: activeCredentials.phase5EbayRefreshToken,
+    phase5EbayUserAccessToken: activeCredentials.phase5EbayUserAccessToken,
+    phase5EbayRefreshScope: activeCredentials.phase5EbayRefreshScope,
+    phase5EbayUserAccessTokenIssuedAt: activeCredentials.phase5EbayUserAccessTokenIssuedAt
+  };
+}
+
+function emitEbayListingsScheduleProgress(sender, payload = {}) {
+  const message = normalizeText(payload?.message || payload?.stage || '');
+  if (message) {
+    appendPhase5ActivityLog(message, progressLogType(payload), 'ebay_listings_automation');
+  }
+  try {
+    if (sender && !sender.isDestroyed()) {
+      sender.send('ebaysandbox:progress', payload);
+      return;
+    }
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      mainWindow.webContents.send('ebaysandbox:progress', payload);
+    }
+  } catch (_) {}
+}
+
+function emitPhase5Progress(sender, payload = {}) {
+  const message = normalizeText(payload?.message || payload?.stage || '');
+  if (message) {
+    appendPhase5ActivityLog(message, progressLogType(payload), 'phase5_publish');
+  }
+  try {
+    if (sender && !sender.isDestroyed()) {
+      sender.send('phase5:progress', payload);
+      return;
+    }
+    if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents) {
+      mainWindow.webContents.send('phase5:progress', payload);
+    }
+  } catch (_) {}
+}
+
+async function runScheduledSandboxPostImportAutomation({
+  runOptions = {},
+  summary = {},
+  emitProgress = () => {},
+  stored = {}
+} = {}) {
+  const batchIpns = Array.isArray(summary?.ebaySandboxBatchIpns)
+    ? summary.ebaySandboxBatchIpns.map(value => normalizeUpperIpn(value)).filter(Boolean)
+    : [];
+
+  try {
+    emitProgress({
+      stage: 'ebaysandbox_brand_propagation',
+      percent: 94,
+      counts: summary,
+      message: 'Starting Brand propagation from eBay Item Specifics JSON...'
+    });
+    const brandPropagationSummary = await runEbayBrandPropagation({
+      ...runOptions,
+      sourceBaseId: runOptions.airtableBaseId,
+      destinationBaseId: runOptions.itemSpecificsBaseId,
+      sourceTableName: runOptions.ebaySandboxTableName || DEFAULT_EBAY_SANDBOX_TABLE,
+      sourceIpns: batchIpns
+    }, progress => {
+      emitProgress(progress);
+    });
+    summary.brandPropagation = brandPropagationSummary;
+    emitProgress({
+      stage: 'ebaysandbox_brand_propagation',
+      percent: 100,
+      counts: summary,
+      message:
+        `Brand propagation completed: scanned=${brandPropagationSummary?.sourceRowsScanned || 0}, ` +
+        `written=${brandPropagationSummary?.written || 0}`
+    });
+  } catch (error) {
+    const detail = error?.message || String(error);
+    summary.brandPropagation = {
+      success: false,
+      message: detail
+    };
+    emitProgress({
+      stage: 'ebaysandbox_brand_propagation_error',
+      percent: 100,
+      counts: summary,
+      message: `Brand propagation failed: ${detail}`
+    });
+  }
+
+  const autoRunPostImport =
+    String(
+      runOptions.ebaySandboxAutoRunPostImportPhases ??
+        stored.ebaySandboxAutoRunPostImportPhases ??
+        process.env.EBAY_SANDBOX_AUTO_RUN_POST_IMPORT_PHASES ??
+        'true'
+    )
+      .trim()
+      .toLowerCase() !== 'false';
+  const wroteListingRows = Number(summary?.recordsWritten || 0) > 0;
+  const hasFetchedBatchIpns = batchIpns.length > 0;
+
+  if (autoRunPostImport && (wroteListingRows || hasFetchedBatchIpns)) {
+    emitProgress({
+      stage: 'ebaysandbox_post_import',
+      percent: 99,
+      counts: summary,
+      message: 'Starting post-import automation: batch creation -> Phase4 -> Phase6 -> Phase7.2 -> Phase7.4...'
+    });
+
+    try {
+      const postImportSummary = await runPostEbayListingsAutomation({
+        ...runOptions,
+        phase4DListingsTable: resolveListingsTableName(
+          runOptions.phase4DListingsTable,
+          runOptions.ebaySandboxTableName,
+          runOptions.phase6ListingsTable,
+          runOptions.phase74ListingsTable,
+          DEFAULT_EBAY_LISTINGS_TABLE
+        ),
+        phase6ListingsTable: resolveListingsTableName(
+          runOptions.phase6ListingsTable,
+          runOptions.ebaySandboxTableName,
+          runOptions.phase4DListingsTable,
+          runOptions.phase74ListingsTable,
+          DEFAULT_EBAY_LISTINGS_TABLE
+        ),
+        phase74ListingsTable: resolveListingsTableName(
+          runOptions.phase74ListingsTable,
+          runOptions.ebaySandboxTableName,
+          runOptions.phase6ListingsTable,
+          runOptions.phase4DListingsTable,
+          DEFAULT_EBAY_LISTINGS_TABLE
+        ),
+        ebaySandboxBatchIpns: batchIpns
+      }, {
+        onProgress: payload => {
+          emitProgress(payload);
+        }
+      });
+      summary.postImportAutomation = postImportSummary;
+      if (postImportSummary?.blocked) {
+        emitProgress({
+          stage: 'ebaysandbox_post_import_blocked',
+          percent: 100,
+          counts: summary,
+          message: postImportSummary?.message || 'Post-import automation blocked by missing configuration.'
+        });
+      } else {
+        emitProgress({
+          stage: 'ebaysandbox_post_import',
+          percent: 100,
+          counts: summary,
+          message: 'Post-import automation completed: batch creation -> Phase4 -> Phase6 -> Phase7.2 -> Phase7.4.'
+        });
+      }
+    } catch (automationError) {
+      const failedPhase = normalizeText(automationError?.postImportPhaseLabel || summary.failedPhaseLabel || '');
+      const detail = formatDetailedErrorMessage(automationError);
+      const debug = formatErrorDebugContext(automationError);
+      summary.postImportAutomationError = detail;
+      if (failedPhase) {
+        summary.postImportFailedPhase = failedPhase;
+      }
+      const failureMessage = failedPhase
+        ? `Post-import automation failed at ${failedPhase}: ${detail}`
+        : `Post-import automation failed: ${detail}`;
+      emitInventoryAutoChainLog(failureMessage, 'error');
+      if (debug) {
+        emitInventoryAutoChainLog(`Post-import automation debug: ${debug}`, 'error');
+      }
+      emitProgress({
+        stage: 'ebaysandbox_post_import_failed',
+        percent: 100,
+        counts: summary,
+        message: failureMessage
+      });
+    }
+  } else if (autoRunPostImport && !wroteListingRows && !hasFetchedBatchIpns) {
+    const reason =
+      `Post-import automation skipped: no new listing rows were written and no batch IPNs were detected ` +
+      `(recordsWritten=${Number(summary?.recordsWritten || 0)}, recordsPlanned=${Number(summary?.recordsPlanned || 0)}, batchIpns=${batchIpns.length}).`;
+    emitInventoryAutoChainLog(reason);
+    emitProgress({
+      stage: 'ebaysandbox_post_import_skipped_no_writes',
+      percent: 100,
+      counts: summary,
+      message: reason
+    });
+  }
+}
+
+function buildScheduledEbayListingsRunOptions(key = '', options = {}) {
+  const schedule = EBAY_LISTINGS_SCHEDULES[key];
+  if (!schedule) throw new Error('Unknown eBay listings schedule.');
+  const stored = getInventoryConfig('phase2Config') || {};
+  const baseOptions = applyEbayCredentialSetForEnvironment({
+    ...stored,
+    ...options,
+    dryRun: false,
+    ebaySandboxDryRun: false,
+    ebaySandboxDestination: schedule.environment === 'production' ? 'sandbox' : 'airtable',
+    ebaySandboxTableName: resolveEbaySandboxTableName(
+      options.ebaySandboxTableName,
+      stored.ebaySandboxTableName,
+      stored.phase5ListingsTable,
+      stored.ebayMockTableName
+    ),
+    ebaySandboxFetchLimit: Number(options.ebaySandboxFetchLimit || stored.ebaySandboxFetchLimit || 200) || 200,
+    ebaySandboxFetchPagingMode: normalizeEbayFetchPagingMode(
+      options.ebaySandboxFetchPagingMode ||
+        options.ebaySandboxFetchMode ||
+        stored.ebaySandboxFetchPagingMode ||
+        stored.ebaySandboxFetchMode ||
+        DEFAULT_EBAY_FETCH_PAGING_MODE
+    )
+  }, schedule.environment);
+  return baseOptions;
+}
+
+function makeEbayListingsScheduleRunner(key = '', options = {}, sender = null) {
+  return async context => {
+    const schedule = EBAY_LISTINGS_SCHEDULES[key];
+    return withEbayAutomationLock(
+      `ebaylistings:${key}`,
+      schedule?.label || 'eBay listings automation',
+      sender,
+      async () => {
+        const runOptions = await attachPhase5PublishedState(
+          buildScheduledEbayListingsRunOptions(key, options),
+          `ebayListingsSchedule:${key}`
+        );
+        emitEbayListingsScheduleProgress(sender, {
+          stage: `ebaylistings_schedule_${key}`,
+          percent: 1,
+          counts: null,
+          message: `${schedule.label} scheduled run started (${context?.trigger || 'scheduled'}).`
+        });
+        const summary = await runEbaySandboxInventoryImport(runOptions, progress => {
+          emitEbayListingsScheduleProgress(sender, progress);
+        });
+        const stored = getInventoryConfig('phase2Config') || {};
+        if (key === 'sandbox_to_airtable') {
+          await runScheduledSandboxPostImportAutomation({
+            runOptions,
+            summary,
+            stored,
+            emitProgress: progress => {
+              emitEbayListingsScheduleProgress(sender, progress);
+            }
+          });
+        }
+        saveInventoryConfig('phase2Config', stripPhase5LocalPublishedCache({
+          ...stored,
+          ...options,
+          phase5EbayEnvironment: runOptions.phase5EbayEnvironment,
+          ebaySandboxDryRun: false,
+          ebaySandboxTableName: runOptions.ebaySandboxTableName,
+          ebaySandboxFetchLimit: runOptions.ebaySandboxFetchLimit,
+          ebaySandboxFetchPagingMode: runOptions.ebaySandboxFetchPagingMode,
+          [schedule.activeKey]: true
+        }));
+        return { success: true, summary };
+      }
+    );
+  };
+}
+
 ipcMain.handle('ebaysandbox:run', async (event, options = {}) => {
+  let acquiredEbayAutomationLockKey = '';
+  let acquiredEbayAutomationLockLabel = '';
+  let completedEbayAutomation = false;
   try {
     const stored = getInventoryConfig('phase2Config') || {};
     const dryRun =
@@ -5031,10 +6393,77 @@ ipcMain.handle('ebaysandbox:run', async (event, options = {}) => {
       )
     };
     const runOptions = await attachPhase5PublishedState(runOptionsBase, 'ebaysandbox:run');
+    if (!dryRun) {
+      const lockLabel = 'Sandbox to Airtable import';
+      const lock = acquireEbayAutomationLock('ebaysandbox:run', lockLabel);
+      if (!lock.acquired) {
+        event.sender.send('ebaysandbox:progress', {
+          stage: 'error',
+          percent: 100,
+          counts: null,
+          message: lock.message
+        });
+        emitPhase5ActivityLog(event.sender, lock.message, 'error', 'ebay_automation_lock');
+        return {
+          success: false,
+          skipped: true,
+          reason: 'ebay_automation_already_running',
+          message: lock.message,
+          lock: lock.status
+        };
+      }
+      acquiredEbayAutomationLockKey = 'ebaysandbox:run';
+      acquiredEbayAutomationLockLabel = lockLabel;
+      emitPhase5ActivityLog(event.sender, `${lockLabel} started.`, '', 'ebay_automation_lock');
+    }
 
     const summary = await runEbaySandboxInventoryImport(runOptions, progress => {
       event.sender.send('ebaysandbox:progress', progress);
     });
+    const batchIpns = Array.isArray(summary?.ebaySandboxBatchIpns)
+      ? summary.ebaySandboxBatchIpns.map(value => normalizeUpperIpn(value)).filter(Boolean)
+      : [];
+
+    if (!dryRun) {
+      try {
+        event.sender.send('ebaysandbox:progress', {
+          stage: 'ebaysandbox_brand_propagation',
+          percent: 94,
+          counts: summary,
+          message: 'Starting Brand propagation from eBay Item Specifics JSON...'
+        });
+        const brandPropagationSummary = await runEbayBrandPropagation({
+          ...runOptions,
+          sourceBaseId: runOptions.airtableBaseId,
+          destinationBaseId: runOptions.itemSpecificsBaseId,
+          sourceTableName: runOptions.ebaySandboxTableName || DEFAULT_EBAY_SANDBOX_TABLE,
+          sourceIpns: batchIpns
+        }, progress => {
+          event.sender.send('ebaysandbox:progress', progress);
+        });
+        summary.brandPropagation = brandPropagationSummary;
+        event.sender.send('ebaysandbox:progress', {
+          stage: 'ebaysandbox_brand_propagation',
+          percent: 100,
+          counts: summary,
+          message:
+            `Brand propagation completed: scanned=${brandPropagationSummary?.sourceRowsScanned || 0}, ` +
+            `written=${brandPropagationSummary?.written || 0}`
+        });
+      } catch (error) {
+        const detail = error?.message || String(error);
+        summary.brandPropagation = {
+          success: false,
+          message: detail
+        };
+        event.sender.send('ebaysandbox:progress', {
+          stage: 'ebaysandbox_brand_propagation_error',
+          percent: 100,
+          counts: summary,
+          message: `Brand propagation failed: ${detail}`
+        });
+      }
+    }
 
     const autoRunPostImport =
       String(
@@ -5046,9 +6475,6 @@ ipcMain.handle('ebaysandbox:run', async (event, options = {}) => {
         .trim()
         .toLowerCase() !== 'false';
     const wroteListingRows = Number(summary?.recordsWritten || 0) > 0;
-    const batchIpns = Array.isArray(summary?.ebaySandboxBatchIpns)
-      ? summary.ebaySandboxBatchIpns.map(value => normalizeUpperIpn(value)).filter(Boolean)
-      : [];
     const hasFetchedBatchIpns = batchIpns.length > 0;
 
     if (!dryRun && autoRunPostImport && (wroteListingRows || hasFetchedBatchIpns)) {
@@ -5106,14 +6532,25 @@ ipcMain.handle('ebaysandbox:run', async (event, options = {}) => {
           });
         }
       } catch (automationError) {
+        const failedPhase = normalizeText(automationError?.postImportPhaseLabel || summary.failedPhaseLabel || '');
         const detail = formatDetailedErrorMessage(automationError);
+        const debug = formatErrorDebugContext(automationError);
         summary.postImportAutomationError = detail;
-        emitInventoryAutoChainLog(`Post-import automation failed: ${detail}`, 'error');
+        if (failedPhase) {
+          summary.postImportFailedPhase = failedPhase;
+        }
+        const failureMessage = failedPhase
+          ? `Post-import automation failed at ${failedPhase}: ${detail}`
+          : `Post-import automation failed: ${detail}`;
+        emitInventoryAutoChainLog(failureMessage, 'error');
+        if (debug) {
+          emitInventoryAutoChainLog(`Post-import automation debug: ${debug}`, 'error');
+        }
         event.sender.send('ebaysandbox:progress', {
           stage: 'ebaysandbox_post_import_failed',
           percent: 100,
           counts: summary,
-          message: `Post-import automation failed: ${detail}`
+          message: failureMessage
         });
       }
     } else if (!dryRun && autoRunPostImport && !wroteListingRows && !hasFetchedBatchIpns) {
@@ -5129,6 +6566,7 @@ ipcMain.handle('ebaysandbox:run', async (event, options = {}) => {
       });
     }
 
+    completedEbayAutomation = true;
     return {
       success: true,
       summary
@@ -5145,6 +6583,93 @@ ipcMain.handle('ebaysandbox:run', async (event, options = {}) => {
       success: false,
       message
     };
+  } finally {
+    if (acquiredEbayAutomationLockKey) {
+      releaseEbayAutomationLock(acquiredEbayAutomationLockKey);
+      emitPhase5ActivityLog(
+        event.sender,
+        completedEbayAutomation
+          ? `${acquiredEbayAutomationLockLabel || 'eBay automation'} finished.`
+          : `${acquiredEbayAutomationLockLabel || 'eBay automation'} stopped after error.`,
+        completedEbayAutomation ? 'success' : 'error',
+        'ebay_automation_lock'
+      );
+    }
+  }
+});
+
+ipcMain.handle('ebaylistings-schedule:start', async (event, options = {}) => {
+  try {
+    const key = normalizeEbayListingsScheduleKey(options.key);
+    if (!key) throw new Error('Choose a valid eBay listings schedule.');
+    const schedule = EBAY_LISTINGS_SCHEDULES[key];
+    const time = String(options.time || '').trim();
+    const cronExpression = buildDailyCronFromTime(time);
+    const timezone = String(options.timezone || '').trim();
+    const stored = getInventoryConfig('phase2Config') || {};
+    const runOptions = buildScheduledEbayListingsRunOptions(key, options);
+    const status = startEbayListingsSchedule(
+      key,
+      { cronExpression, timezone },
+      makeEbayListingsScheduleRunner(key, runOptions, event.sender)
+    );
+
+    saveInventoryConfig('phase2Config', stripPhase5LocalPublishedCache({
+      ...stored,
+      ...options,
+      ebaySandboxDryRun: false,
+      ebaySandboxTableName: runOptions.ebaySandboxTableName,
+      ebaySandboxFetchLimit: runOptions.ebaySandboxFetchLimit,
+      ebaySandboxFetchPagingMode: runOptions.ebaySandboxFetchPagingMode,
+      ebayListingsScheduleTimezone: timezone,
+      [schedule.activeKey]: true,
+      [schedule.timeKey]: time,
+      [schedule.cronKey]: cronExpression
+    }));
+
+    return { success: true, status };
+  } catch (error) {
+    return { success: false, message: formatDetailedErrorMessage(error) };
+  }
+});
+
+ipcMain.handle('ebaylistings-schedule:stop', async (_, options = {}) => {
+  try {
+    const key = normalizeEbayListingsScheduleKey(options.key);
+    if (!key) throw new Error('Choose a valid eBay listings schedule.');
+    const schedule = EBAY_LISTINGS_SCHEDULES[key];
+    const status = stopEbayListingsSchedule(key);
+    const stored = getInventoryConfig('phase2Config') || {};
+    saveInventoryConfig('phase2Config', stripPhase5LocalPublishedCache({
+      ...stored,
+      [schedule.activeKey]: false
+    }));
+    return { success: true, status };
+  } catch (error) {
+    return { success: false, message: formatDetailedErrorMessage(error) };
+  }
+});
+
+ipcMain.handle('ebaylistings-schedule:get-status', async () => ({
+  success: true,
+  statuses: getAllEbayListingsScheduleStatuses()
+}));
+
+ipcMain.handle('ebaylistings-schedule:run-now', async (event, options = {}) => {
+  try {
+    const key = normalizeEbayListingsScheduleKey(options.key);
+    if (!key) throw new Error('Choose a valid eBay listings schedule.');
+    const result = await runEbayListingsScheduleNow(
+      key,
+      makeEbayListingsScheduleRunner(key, buildScheduledEbayListingsRunOptions(key, options), event.sender)
+    );
+    return {
+      success: !!result?.success,
+      summary: result?.summary || null,
+      message: result?.message || ''
+    };
+  } catch (error) {
+    return { success: false, message: formatDetailedErrorMessage(error) };
   }
 });
 
@@ -5218,6 +6743,7 @@ function createWindow() {
       // Resume any active reporting schedules
       resumeSchedule();
       resumeWorkOrdersSchedule();
+      quickBooksAutomationScheduler.resumeSchedule();
       
       // Initialize inventory webhook schedule if it was previously active
       initInventorySchedule();
@@ -5280,6 +6806,28 @@ function createWindow() {
         console.error('Phase5 auto-push resume failed:', phase5ResumeError.message);
       }
 
+      // Resume scheduled eBay listing transfer jobs if they were active.
+      try {
+        const storedPhase2 = getInventoryConfig('phase2Config') || {};
+        for (const [key, schedule] of Object.entries(EBAY_LISTINGS_SCHEDULES)) {
+          const shouldResume =
+            String(storedPhase2[schedule.activeKey] ?? 'false').trim().toLowerCase() === 'true';
+          if (!shouldResume) continue;
+          const time = String(storedPhase2[schedule.timeKey] || (key === 'production_to_sandbox' ? '01:00' : '03:00')).trim();
+          const cronExpression = String(storedPhase2[schedule.cronKey] || buildDailyCronFromTime(time)).trim();
+          const timezone = String(storedPhase2.ebayListingsScheduleTimezone || '').trim();
+          const runOptions = buildScheduledEbayListingsRunOptions(key, storedPhase2);
+          startEbayListingsSchedule(
+            key,
+            { cronExpression, timezone },
+            makeEbayListingsScheduleRunner(key, runOptions, null)
+          );
+          console.log(`eBay listings schedule resumed: ${schedule.label}`);
+        }
+      } catch (ebayListingsScheduleResumeError) {
+        console.error('eBay listings schedule resume failed:', ebayListingsScheduleResumeError.message);
+      }
+
       const writebackConfig = buildPhase2WritebackConfig();
       if (parseBoolean(writebackConfig.enabled, false)) {
         phase2WritebackPoller.start(writebackConfig);
@@ -5303,7 +6851,6 @@ function createWindow() {
 // Start OAuth2 callback server
 const http = require('http');
 const url = require('url');
-const { shell } = require('electron');
 
 http.createServer(async (req, res) => {
   const queryUrl = url.parse(req.url, true);
@@ -5364,14 +6911,21 @@ app.on('before-quit', () => {
   phase2AutoRunService.stop();
   phase2WritebackPoller.stop();
   stopPhase4WritebackPoller();
-  stopWorkOrdersSchedule();
+  stopWorkOrdersSchedule({ persistInactive: false });
 });
 
 app.on('window-all-closed', () => {
   phase2AutoRunService.stop();
   phase2WritebackPoller.stop();
   stopPhase4WritebackPoller();
-  stopWorkOrdersSchedule();
+  stopWorkOrdersSchedule({ persistInactive: false });
   if (process.platform !== 'darwin') app.quit();
 });
+
+
+
+
+
+
+
 

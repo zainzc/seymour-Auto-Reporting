@@ -1,17 +1,19 @@
 const { loadEnv } = require('../config/loadEnv');
 const AirtableService = require('../services/airtableService');
 const AirtableSchemaService = require('../services/airtableSchemaService');
+const {
+  loadRulesLogicFixedRuleSet,
+  resolveRulesLogicTableName
+} = require('../services/rulesLogicService');
 const { chunkArray } = require('../utils/chunk');
-const oauth2Service = require('../services/oauth2Service');
-const { google } = require('googleapis');
 const ElectronStore = require('electron-store').default;
-const ExcelJS = require('exceljs');
 const path = require('path');
 
 loadEnv();
 
 const DEFAULT_EBAY_LISTINGS_TABLE = 'eBay Listings (API)';
 const LEGACY_EBAY_LISTINGS_TABLE = 'eBay Listings (API) (Mock)';
+const DEFAULT_RULES_TABLE_NAME = 'Rule Logic';
 const MASTER_LOAD_LOG_EVERY_ROWS = 5000;
 const LISTING_C_SPECIFICS_FIELD = 'Item Specifics - All C: values relevant to item';
 const EBAY_LISTING_IPN_FIELDS = [
@@ -58,6 +60,23 @@ function parseJsonObject(value) {
     return null;
   }
   return null;
+}
+
+function getFieldValueByName(fields = {}, candidates = []) {
+  if (!fields || typeof fields !== 'object') return '';
+  const names = Array.isArray(candidates) ? candidates : [candidates];
+  for (const candidate of names) {
+    const target = normalizeText(candidate).toLowerCase();
+    if (!target) continue;
+    const key = Object.keys(fields).find(item => normalizeText(item).toLowerCase() === target);
+    if (!key) continue;
+    const value = fields[key];
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string' && !value.trim()) continue;
+    if (Array.isArray(value) && value.length === 0) continue;
+    return value;
+  }
+  return '';
 }
 
 function normalizeCSpecificKey(value = '') {
@@ -109,21 +128,20 @@ function parseArgs(argv = []) {
       .split(',')
       .map(item => normalizeText(item).toUpperCase())
       .filter(Boolean),
-    authContext: normalizeText(getArg('--auth-context') || process.env.PHASE4_GOOGLE_AUTH_CONTEXT || 'inventory'),
-    rulesDriveFile: normalizeText(
-      getArg('--rules-drive-file') ||
+    rulesTableName: normalizeText(
+      getArg('--rules-table') ||
+        getArg('--rules-drive-file') ||
+        process.env.PHASE4_RULES_TABLE ||
         process.env.PHASE4_RULES_DRIVE_FILE ||
         process.env.ITEM_SPECIFIC_RULES_DRIVE_FILE ||
-        ''
+        DEFAULT_RULES_TABLE_NAME
     ),
     globalDefaultsTable: normalizeText(
       getArg('--global-defaults-table') ||
         process.env.PHASE4_GLOBAL_DEFAULTS_TABLE ||
-        'Fixed Item Specifics (Global Defaults)'
+        DEFAULT_RULES_TABLE_NAME
     ),
-    phase4DListingsTable: normalizeText(
-      getArg('--phase4d-listings-table') || process.env.PHASE4D_LISTINGS_TABLE || ''
-    ),
+    phase4DListingsTable: normalizeText(getArg('--phase4d-listings-table') || process.env.PHASE4D_LISTINGS_TABLE || ''),
     restrictToListingsPrefixIpns:
       normalizeText(
         getArg('--restrict-to-listing-prefix-ipns') ||
@@ -131,7 +149,6 @@ function parseArgs(argv = []) {
           process.env.PHASE4B_RESTRICT_TO_LISTING_PREFIX_IPNS ||
           'true'
       ).toLowerCase() !== 'false',
-    logicSheetName: normalizeText(getArg('--logic-sheet') || process.env.PHASE4_LOGIC_SHEET || 'Logic'),
     sampleLimit: Number(getArg('--sample-limit') || 30) || 30
   };
 }
@@ -175,64 +192,66 @@ function formatAirtableError(error) {
   return status ? `HTTP ${status}: ${detail}` : String(detail);
 }
 
-function extractDriveFileId(input) {
-  const text = normalizeText(input);
-  if (!text) return '';
-  if (/^[a-zA-Z0-9_-]{20,}$/.test(text)) return text;
+class MergedPrefixRuleMap extends Map {
+  constructor(allRules = new Map(), entries = []) {
+    super(entries);
+    this.allRules = allRules instanceof Map ? allRules : new Map();
+  }
 
-  const dMatch = text.match(/\/d\/([a-zA-Z0-9_-]{20,})/);
-  if (dMatch?.[1]) return dMatch[1];
-
-  const idMatch = text.match(/[?&]id=([a-zA-Z0-9_-]{20,})/);
-  if (idMatch?.[1]) return idMatch[1];
-
-  return '';
+  get(prefix) {
+    const merged = new Map(this.allRules);
+    const specific = super.get(prefix);
+    if (specific instanceof Map) {
+      for (const [fieldName, value] of specific.entries()) {
+        merged.set(fieldName, value);
+      }
+    }
+    return merged.size > 0 ? merged : undefined;
+  }
 }
 
-async function loadWorkbookFromDrive(fileOrUrl, authContext = 'inventory') {
-  const REQUEST_TIMEOUT_MS = 90000;
-  const MAX_ATTEMPTS = 3;
-  const fileId = extractDriveFileId(fileOrUrl);
-  if (!fileId) {
-    throw new Error('Invalid Google Drive file ID/URL for rules workbook.');
-  }
-  if (!oauth2Service.isAuthenticated(authContext)) {
-    throw new Error(`Google account is not connected for auth context '${authContext}'.`);
-  }
-
-  const auth = oauth2Service.getAuthenticatedClient(authContext);
-  const drive = google.drive({ version: 'v3', auth });
-  let response = null;
-  let lastError = null;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
-    try {
-      response = await drive.files.get(
-        { fileId, alt: 'media' },
-        { responseType: 'arraybuffer', timeout: REQUEST_TIMEOUT_MS }
-      );
-      break;
-    } catch (error) {
-      lastError = error;
-      if (attempt >= MAX_ATTEMPTS) break;
-      const delayMs = 1200 * attempt;
-      await new Promise(resolve => setTimeout(resolve, delayMs));
+function buildFixedFieldValueMap(entries = new Map()) {
+  const out = new Map();
+  for (const [, ruleMeta] of entries instanceof Map ? entries.entries() : []) {
+    const fieldName = normalizeText(ruleMeta?.fieldName || '');
+    const fixedValue = normalizeText(ruleMeta?.value || '');
+    if (!fieldName || !fixedValue) continue;
+    if (!out.has(fieldName)) {
+      out.set(fieldName, fixedValue);
     }
   }
-  if (!response) {
-    const detail =
-      lastError?.response?.data?.error?.message ||
-      lastError?.response?.data?.error ||
-      lastError?.message ||
-      String(lastError || 'Unknown Google Drive error');
-    throw new Error(
-      `Failed to download rules workbook from Google Drive after ${MAX_ATTEMPTS} attempts (timeout=${REQUEST_TIMEOUT_MS}ms): ${detail}`
-    );
+  return out;
+}
+
+async function loadRulesFromAirtable(itemService, tableName, ruleTypes = ['F']) {
+  const allowedRules = new Set(
+    (Array.isArray(ruleTypes) ? ruleTypes : [ruleTypes])
+      .map(item => normalizeText(item).toUpperCase())
+      .filter(Boolean)
+  );
+  if (allowedRules.size > 0 && !allowedRules.has('F')) {
+    return {
+      byPrefix: new MergedPrefixRuleMap(),
+      scannedRows: 0,
+      loadedRules: 0,
+      tableName: resolveRulesLogicTableName(tableName)
+    };
   }
 
-  const wb = new ExcelJS.Workbook();
-  const buffer = Buffer.from(response.data);
-  await wb.xlsx.load(buffer);
-  return { workbook: wb, fileId };
+  const resolvedTableName = resolveRulesLogicTableName(tableName);
+  const fixedRuleSet = await loadRulesLogicFixedRuleSet(itemService, resolvedTableName);
+  const allRules = buildFixedFieldValueMap(fixedRuleSet.all);
+  const prefixEntries = Array.from((fixedRuleSet.byPrefix || new Map()).entries()).map(([prefix, rules]) => [
+    prefix,
+    buildFixedFieldValueMap(rules)
+  ]);
+
+  return {
+    byPrefix: new MergedPrefixRuleMap(allRules, prefixEntries),
+    scannedRows: Number(fixedRuleSet.scannedRows || 0),
+    loadedRules: Number(fixedRuleSet.loadedRules || 0),
+    tableName: resolvedTableName
+  };
 }
 
 async function fetchAllRecordsWithFallback(service, tableNameOrId, selectFields = []) {
@@ -279,52 +298,6 @@ async function fetchAllRecordsWithFallbackAndProgress(
     if (error?.response?.status !== 422) throw error;
     return fetchPaged([]);
   }
-}
-
-function parseLogicWorksheet(ws, sheetName, ruleTypes = ['F']) {
-  if (!ws) {
-    throw new Error(`Rules sheet '${sheetName}' not found.`);
-  }
-
-  const header = ws.getRow(1).values.slice(1).map(value => normalizeText(value).toLowerCase());
-  const idxPrefix = header.indexOf('ipn prefix');
-  const idxField = header.indexOf('item specific');
-  const idxRule = header.indexOf('rule');
-  const idxFValue = header.indexOf('(f) value');
-
-  if (idxPrefix < 0 || idxField < 0 || idxRule < 0 || idxFValue < 0) {
-    throw new Error(`Rules sheet '${sheetName}' missing required columns.`);
-  }
-
-  const allowedRules = new Set(ruleTypes.map(item => normalizeText(item).toUpperCase()));
-  const byPrefix = new Map();
-  let scannedRows = 0;
-
-  for (let r = 2; r <= ws.rowCount; r += 1) {
-    const row = ws.getRow(r).values.slice(1);
-    const prefix = normalizeText(row[idxPrefix]);
-    const fieldName = normalizeText(row[idxField]);
-    const rule = normalizeText(row[idxRule]).toUpperCase();
-    const fixedValue = normalizeText(row[idxFValue]);
-    if (!prefix && !fieldName && !rule && !fixedValue) continue;
-
-    scannedRows += 1;
-    if (!allowedRules.has(rule)) continue;
-    if (!/^\d{3}$/.test(prefix)) continue;
-    if (!fieldName.startsWith('C:')) continue;
-    if (!fixedValue) continue;
-
-    if (!byPrefix.has(prefix)) byPrefix.set(prefix, new Map());
-    // first non-blank deterministic value wins to preserve spreadsheet order.
-    if (!byPrefix.get(prefix).has(fieldName)) {
-      byPrefix.get(prefix).set(fieldName, fixedValue);
-    }
-  }
-
-  return {
-    byPrefix,
-    scannedRows
-  };
 }
 
 async function patchTableRecords(itemService, tableId, updates = [], options = {}) {
@@ -432,6 +405,8 @@ async function runPhase4RulesPopulate(options = {}, progressCallback = () => {})
     ...options
   };
   const stored = loadPhaseConfigFromStore();
+  args.rulesTableName = resolveRulesLogicTableName(args.rulesTableName, args.globalDefaultsTable);
+  args.globalDefaultsTable = args.rulesTableName;
 
   const airtableToken = normalizeText(process.env.AIRTABLE_TOKEN || stored.airtableToken);
   const masterBaseId = normalizeText(process.env.AIRTABLE_BASE_ID || stored.airtableBaseId);
@@ -449,42 +424,50 @@ async function runPhase4RulesPopulate(options = {}, progressCallback = () => {})
       process.env.ITEM_SPECIFICS_BASE_ID ||
       stored.itemSpecificsBaseId
   );
+  const rulesLogicBaseId = normalizeText(
+    process.env.AIRTABLE_RULES_LOGIC_BASE_ID ||
+      process.env.RULES_LOGIC_BASE_ID ||
+      stored.rulesLogicBaseId ||
+      masterBaseId
+  );
 
   if (!airtableToken) throw new Error('Missing AIRTABLE_TOKEN.');
   if (!masterBaseId) throw new Error('Missing AIRTABLE_BASE_ID (Master base).');
   if (!itemSpecificsBaseId) {
     throw new Error('Missing item specifics base ID (AIRTABLE_ITEM_SPECIFICS_BASE_ID).');
   }
-  if (!args.rulesDriveFile) {
-    throw new Error('Missing rules drive file. Provide --rules-drive-file=<FILE_ID_OR_URL>.');
+  if (!args.rulesTableName) {
+    throw new Error('Missing rules table name. Provide --rules-table=<TABLE_NAME>.');
   }
 
   emitProgress(progressCallback, {
     stage: 'phase4rules_load_rules',
     percent: 10,
-    message: 'Loading rules workbook from Google Drive...'
+    message: 'Loading fixed F rules from Airtable Rules Logic table...'
   });
 
   let fixedRulesByPrefix;
   let logicRowsScanned = 0;
   let rulesSource = '';
-  const { workbook, fileId } = await loadWorkbookFromDrive(args.rulesDriveFile, args.authContext);
+  const rulesService = new AirtableService({
+    token: airtableToken,
+    baseId: rulesLogicBaseId
+  });
+  const { byPrefix, scannedRows } = await loadRulesFromAirtable(rulesService, args.rulesTableName, args.ruleTypes);
+  fixedRulesByPrefix = byPrefix;
+  logicRowsScanned = scannedRows;
+  rulesSource = `airtable:${args.rulesTableName}`;
   emitProgress(progressCallback, {
     stage: 'phase4rules_load_rules',
     percent: 11,
-    message: `Rules workbook loaded from Google Drive (fileId=${fileId}). Parsing Logic sheet...`
+    message: `Rules loaded from Airtable table '${args.rulesTableName}'.`
   });
-  const ws = workbook.getWorksheet(args.logicSheetName);
-  const parsed = parseLogicWorksheet(ws, args.logicSheetName, args.ruleTypes);
-  fixedRulesByPrefix = parsed.byPrefix;
-  logicRowsScanned = parsed.scannedRows;
-  rulesSource = `google_drive:${fileId}`;
   emitProgress(progressCallback, {
     stage: 'phase4rules_load_rules',
     percent: 12,
     message:
-      `Rules parsed from Logic sheet '${args.logicSheetName}': ` +
-      `prefixes=${fixedRulesByPrefix.size}, rows=${logicRowsScanned}, ruleTypes=${args.ruleTypes.join(',')}`
+      `Rules Logic parsed from Airtable table '${args.rulesTableName}': ` +
+      `prefixGroups=${fixedRulesByPrefix.size}, rows=${logicRowsScanned}, ruleTypes=${args.ruleTypes.join(',')}`
   });
 
   const schemaService = new AirtableSchemaService({
@@ -567,13 +550,13 @@ async function runPhase4RulesPopulate(options = {}, progressCallback = () => {})
   emitProgress(progressCallback, {
     stage: 'phase4rules_scan_tables',
     percent: 18,
-    message: `Loading global defaults from '${args.globalDefaultsTable}'...`
+    message: `Using '${args.rulesTableName}' for both prefix-specific and global 'All' F rules.`
   });
-  const globalDefaultsMap = await loadGlobalDefaultsMap(itemService, args.globalDefaultsTable);
+  const globalDefaultsMap = new Map();
   emitProgress(progressCallback, {
     stage: 'phase4rules_scan_tables',
     percent: 19,
-    message: `Global defaults loaded: entries=${globalDefaultsMap.size}`
+    message: 'Global defaults are already merged from the same Rules Logic table.'
   });
 
   emitProgress(progressCallback, {
@@ -652,8 +635,7 @@ async function runPhase4RulesPopulate(options = {}, progressCallback = () => {})
     dryRun: args.dryRun,
     ruleTypes: args.ruleTypes,
     rulesSource,
-    authContext: args.authContext,
-    rulesDriveFile: args.rulesDriveFile || '',
+    rulesTableName: args.rulesTableName || '',
     globalDefaultsTable: args.globalDefaultsTable,
     listingsTable,
     restrictToListingsPrefixIpns: Boolean(args.restrictToListingsPrefixIpns),
@@ -661,7 +643,6 @@ async function runPhase4RulesPopulate(options = {}, progressCallback = () => {})
     listingsScopeIpns: listingScopeIpns,
     listingsScopeRowsScanned: listingScopeRowsScanned,
     globalDefaultsEntries: globalDefaultsMap.size,
-    logicSheetName: args.logicSheetName,
     logicRowsScanned,
     tablesScanned: 0,
     tablesSkippedNoLogicPrefix: 0,
@@ -725,7 +706,7 @@ async function runPhase4RulesPopulate(options = {}, progressCallback = () => {})
       summary.tablesSkippedNoLogicPrefix += 1;
       if (summary.skippedNoLogicPrefixSamples.length < args.sampleLimit) {
         summary.skippedNoLogicPrefixSamples.push(
-          `[skip][no_logic_prefix] table='${tableName}' prefix='${prefix}' reason='prefix not found in Logic sheet F rules'`
+          `[skip][no_logic_prefix] table='${tableName}' prefix='${prefix}' reason='prefix not found in Rules Logic F rules'`
         );
       }
       continue;
@@ -953,3 +934,5 @@ if (require.main === module) {
 module.exports = {
   runPhase4RulesPopulate
 };
+
+
