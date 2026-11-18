@@ -3,6 +3,26 @@ const assert = require('node:assert/strict');
 
 const { validateTitleRuleContract } = require('../src/services/titleOptimizationRuleContractService');
 
+test('mechanically removed optional referenced wording does not create a false material review', () => {
+  const args = inputs();
+  args.ruleResolution.titleStructure.selected.segments.push({ key: 'detail', kind: 'field', optional: true });
+  args.aiResult.titleSegments.push({ key: 'detail', value: '', contentUnits: [{ text: '', required: false }] });
+  args.aiResult.explicitQualifierDecisions = { claim: { disposition: 'INCLUDED', titleRepresentation: 'Tested',
+    projectionRequired: false, titleUnitRefs: [{ segmentKey: 'detail', unitIndex: 0 }] } };
+  assert.equal(validateTitleRuleContract(args).violations.some(item => item.checkId === 'included-qualifier-missing'), false);
+});
+
+test('configured terminology satisfies an included qualifier without weakening missing-detail checks', () => {
+  const args = inputs();
+  args.candidateTitle = '2014 Control Module 12345';
+  args.ruleResolution.terminologyRules = [{ sourceTerm: 'Chassis ECM', replacementTerm: 'Control Module', action: 'replace' }];
+  args.aiResult.titleSegments[1].value = 'Control Module';
+  args.aiResult.explicitQualifierDecisions = { product: { disposition: 'INCLUDED', titleRepresentation: 'Chassis ECM' } };
+  assert.equal(validateTitleRuleContract(args).violations.some(item => item.checkId === 'included-qualifier-missing'), false);
+  args.aiResult.explicitQualifierDecisions.size = { disposition: 'INCLUDED', titleRepresentation: '2.4L' };
+  assert.equal(validateTitleRuleContract(args).violations.some(item => item.checkId === 'included-qualifier-missing'), true);
+});
+
 function inputs(overrides = {}) {
   return {
     candidateTitle: '2014 Engine 12345',
@@ -320,6 +340,161 @@ test('AI may substantiate a restricted term from ordinary supplied listing evide
   assert.equal(result.violations.some(item => item.checkId === 'restricted-term-authorization'), false);
 });
 
+test('a verified longest restricted phrase suppresses overlapping shorter-term checks', () => {
+  const value = inputs();
+  value.candidateTitle = '2008-2011 Ford Taurus Engine Complete Assembly 1608456';
+  value.ruleResolution.restrictedTerms.rules = [
+    { id: 'complete', term: 'Complete', ruleType: 'requires-authorization' },
+    { id: 'complete-assembly', term: 'Complete Assembly', ruleType: 'requires-authorization' }
+  ];
+  value.promptArtifact.userPayload.resolvedListing.categoryPriorityEvidenceSources = [{
+    id: 'evidence-004', source: 'Item Specifics:Type', evidence: 'Complete Assembly'
+  }];
+  value.aiResult.restrictedTermDecisions = [{
+    term: 'Complete Assembly', used: true, evidenceVerified: true,
+    source: 'evidence-004', evidence: 'Complete Assembly'
+  }];
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+  assert.equal(result.violations.some(item => item.relatedConfigIds?.includes('complete')), false);
+});
+
+test('verified title-segment evidence authorizes a used AI Evidence Check term without duplicate metadata', () => {
+  const value = inputs();
+  value.candidateTitle = '2008-2011 Ford Taurus Engine Complete Assembly 1608456';
+  value.ruleResolution.restrictedTerms.rules = [
+    { id: 'complete-assembly', term: 'Complete Assembly', ruleType: 'requires-authorization' }
+  ];
+  value.promptArtifact.userPayload.resolvedListing.categoryPriorityEvidenceSources = [{
+    id: 'evidence-004', source: 'Item Specifics:Type', evidence: 'Complete Assembly'
+  }];
+  value.aiResult.restrictedTermDecisions = [];
+  value.aiResult.titleSegments = [{
+    key: 'approvedDescriptor', value: 'Complete Assembly', evidenceVerified: true,
+    evidenceIds: ['evidence-004']
+  }];
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+  assert.equal(result.checks.some(item => item.checkId === 'restricted-term-segment-evidence' && item.status === 'PASS'), true);
+});
+
+test('an existing title cannot authorize its own AI Evidence Check claim', () => {
+  const value = inputs();
+  value.candidateTitle = '2014 Ford Engine Tested 12345';
+  value.ruleResolution.restrictedTerms.rules = [
+    { id: 'tested', term: 'Tested', ruleType: 'requires-authorization' }
+  ];
+  value.promptArtifact.userPayload.resolvedListing.categoryPriorityEvidenceSources = [{
+    id: 'evidence-001', source: 'Current eBay Title', evidence: '2014 Ford Engine Tested 12345'
+  }];
+  value.aiResult.restrictedTermDecisions = [{
+    term: 'Tested', used: true, evidenceVerified: true,
+    source: 'evidence-001', evidence: '2014 Ford Engine Tested 12345'
+  }];
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, false);
+  assert.equal(result.violations.some(item => item.checkId === 'restricted-term-authorization'), true);
+});
+
+test('warranty evidence cannot authorize an unrelated Tested claim', () => {
+  const value = inputs();
+  value.candidateTitle = '2014 Ford Engine Tested 12345';
+  value.ruleResolution.restrictedTerms.rules = [
+    { id: 'tested', term: 'Tested', ruleType: 'requires-authorization' }
+  ];
+  value.promptArtifact.userPayload.resolvedListing.categoryPriorityEvidenceSources = [{
+    id: 'evidence-012', source: 'Item Specifics:Manufacturer Warranty', evidence: '6 months'
+  }];
+  value.aiResult.restrictedTermDecisions = [{
+    term: 'Tested', used: true, evidenceVerified: true,
+    source: 'evidence-012', evidence: '6 months means the engine was tested'
+  }];
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, false);
+  assert.equal(result.violations.some(item => item.checkId === 'restricted-term-authorization'), true);
+});
+
+test('an approved terminology equivalent can authorize an AI Evidence Check claim', () => {
+  const value = inputs();
+  value.candidateTitle = '2014 Ford Engine Tested 12345';
+  value.ruleResolution.restrictedTerms.rules = [
+    { id: 'tested', term: 'Tested', ruleType: 'requires-authorization' }
+  ];
+  value.ruleResolution.terminologyRules = [{
+    sourceTerm: 'Run Tested', replacementTerm: 'Tested', action: 'replace'
+  }];
+  value.promptArtifact.userPayload.resolvedListing.categoryPriorityEvidenceSources = [{
+    id: 'evidence-020', source: 'Conditions & Options', evidence: 'Run Tested'
+  }];
+  value.aiResult.restrictedTermDecisions = [{
+    term: 'Tested', used: true, evidenceVerified: true,
+    source: 'evidence-020', evidence: 'Run Tested'
+  }];
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+});
+
+test('an included explicit qualifier must survive runtime title assembly', () => {
+  const value = inputs();
+  value.candidateTitle = '2008-2011 Ford Taurus Engine 12345';
+  value.aiResult.explicitQualifierDecisions = {
+    displacement: { disposition: 'INCLUDED', evidenceIds: ['evidence-001'],
+      titleSegmentKeys: ['engineSize'], titleRepresentation: '3.5L', reason: 'Supported.' }
+  };
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, false);
+  assert.equal(result.violations.some(item => item.checkId === 'included-qualifier-missing'), true);
+});
+
+test('scoped claim decisions supersede contradictory legacy qualifier audit metadata', () => {
+  const value = inputs();
+  value.aiResult.claimDecisions = [{ claimId: 'engine-code', disposition: 'NOT_APPLICABLE',
+    text: 'ED6 Federal', applicationIds: ['application-ed6'], yearScopes: ['2018'] }];
+  value.aiResult.explicitQualifierDecisions = {
+    legacy: { disposition: 'INCLUDED', titleRepresentation: 'ED6 Federal' }
+  };
+  value.aiResult.materialRestrictions = [{ detail: 'ED6 Federal', disposition: 'BLOCKING',
+    appliesToAdvertisedTitle: true, evidenceIds: ['evidence-001'] }];
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+  assert.equal(result.violations.some(item => item.checkId === 'included-qualifier-missing'), false);
+});
+
+test('a standalone shorter restricted term is still checked beside a longer phrase', () => {
+  const value = inputs();
+  value.candidateTitle = 'Complete Engine Complete Assembly 12345';
+  value.ruleResolution.restrictedTerms.rules = [
+    { id: 'complete', term: 'Complete', ruleType: 'requires-authorization' },
+    { id: 'complete-assembly', term: 'Complete Assembly', ruleType: 'requires-authorization' }
+  ];
+  value.promptArtifact.userPayload.resolvedListing.categoryPriorityEvidenceSources = [{
+    id: 'evidence-004', source: 'Item Specifics:Type', evidence: 'Complete Assembly'
+  }];
+  value.aiResult.restrictedTermDecisions = [{
+    term: 'Complete Assembly', used: true, evidenceVerified: true,
+    source: 'evidence-004', evidence: 'Complete Assembly'
+  }];
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, false);
+  assert.equal(result.violations.some(item => item.relatedConfigIds?.includes('complete')), true);
+});
+
 test('unused restricted terms need no AI decision and cannot create a review', () => {
   const value = inputs();
   value.ruleResolution.restrictedTerms.rules = [
@@ -475,7 +650,7 @@ test('self-audit fields remain diagnostic and do not override finalDisposition',
     item.checkId === 'source-conflict-self-audit' && item.status === 'WARN'), true);
 });
 
-test('an unsupported reconstructed retain result blocks completion', () => {
+test('a clean reconstructed title is not blocked by a stale unsupported-claim self-audit', () => {
   const value = inputs();
   value.aiResult.titleAction = 'REWRITE';
   value.aiResult.titleStructureAssembly = {
@@ -487,8 +662,9 @@ test('an unsupported reconstructed retain result blocks completion', () => {
 
   const result = validateTitleRuleContract(value);
 
-  assert.equal(result.passed, false);
-  assert.equal(result.violations.some(item => item.checkId === 'unsupported-reconstructed-retain'), true);
+  assert.equal(result.passed, true);
+  assert.equal(result.violations.some(item => item.checkId === 'unsupported-reconstructed-retain'), false);
+  assert.equal(result.checks.some(item => item.checkId === 'unsupported-claim-self-audit' && item.status === 'WARN'), true);
 });
 
 test('side decision evidence IDs are valid title segment evidence', () => {
@@ -524,7 +700,7 @@ test('blocking qualifier is the authoritative review signal', () => {
   assert.equal(result.checks.some(item => item.checkId === 'material-decision-contradiction'), false);
 });
 
-test('calculated title and count mismatches are diagnostic only', () => {
+test('runtime character count is authoritative and ignores the AI count', () => {
   const value = inputs();
   value.aiResult.finalDisposition = 'COMPLETED';
   value.aiResult.calculatedTitle = 'Different title 12345';
@@ -535,7 +711,7 @@ test('calculated title and count mismatches are diagnostic only', () => {
   assert.equal(result.violations.some(item => item.checkId === 'calculated-title-mismatch'), false);
   assert.equal(result.violations.some(item => item.checkId === 'calculated-character-count'), false);
   assert.equal(result.checks.some(item => item.checkId === 'calculated-title-mismatch' && item.status === 'WARN'), true);
-  assert.equal(result.checks.some(item => item.checkId === 'calculated-character-count' && item.status === 'WARN'), true);
+  assert.equal(result.checks.some(item => item.checkId === 'calculated-character-count'), false);
 });
 
 test('runtime optional trimming validates the AI count against the pre-trim title', () => {
@@ -563,6 +739,49 @@ test('exact existing-title retention is exempt from configured structure reconst
 
   assert.equal(result.passed, true);
   assert.equal(result.violations.some(item => item.checkId === 'structure-self-audit'), false);
+});
+
+test('a configured runtime literal passes when it is present in the retained title', () => {
+  const value = inputs();
+  value.candidateTitle = '2014 Buick Lacrosse Automatic Transmission 2.4L 6 Speed 4CCW 1613869';
+  value.ruleResolution.titleStructure.selected.segments = [
+    { key: 'year', kind: 'field' },
+    { key: 'automaticTransmissionLiteral', kind: 'literal', label: 'Automatic Transmission' },
+    { key: 'sku', kind: 'field' }
+  ];
+  value.aiResult.titleSegments = [
+    { key: 'year', value: '2014', selection: 'REQUIRED', removable: false },
+    { key: 'automaticTransmissionLiteral', value: '', selection: 'REQUIRED', removable: false },
+    { key: 'sku', value: '1613869', selection: 'REQUIRED', removable: false }
+  ];
+  value.aiResult.titleStructureAssembly = { status: 'retained', retainedExistingTitle: true };
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, true);
+  assert.equal(result.violations.some(item => item.checkId === 'required-title-segment'), false);
+  assert.equal(result.checks.some(item => item.checkId === 'configured-literal-present' && item.status === 'PASS'), true);
+});
+
+test('a missing configured runtime literal remains reviewable in a retained title', () => {
+  const value = inputs();
+  value.candidateTitle = '2014 Buick Lacrosse 2.4L 1613869';
+  value.ruleResolution.titleStructure.selected.segments = [
+    { key: 'year', kind: 'field' },
+    { key: 'automaticTransmissionLiteral', kind: 'literal', label: 'Automatic Transmission' },
+    { key: 'sku', kind: 'field' }
+  ];
+  value.aiResult.titleSegments = [
+    { key: 'year', value: '2014', selection: 'REQUIRED', removable: false },
+    { key: 'automaticTransmissionLiteral', value: '', selection: 'REQUIRED', removable: false },
+    { key: 'sku', value: '1613869', selection: 'REQUIRED', removable: false }
+  ];
+  value.aiResult.titleStructureAssembly = { status: 'retained', retainedExistingTitle: true };
+
+  const result = validateTitleRuleContract(value);
+
+  assert.equal(result.passed, false);
+  assert.equal(result.violations.some(item => item.checkId === 'required-title-segment'), true);
 });
 
 test('AI owns semantic side-conflict decisions rather than a keyword code gate', () => {

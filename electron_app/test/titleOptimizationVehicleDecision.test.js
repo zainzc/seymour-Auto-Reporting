@@ -7,6 +7,24 @@ const { decideTitleOptimizationRuntimeResult } = require('../src/services/titleO
 const evidence = 'Fits 2010-2012 Ford Fusion temperature control; 2010-2011 Mercury Milan temperature control';
 const prompt = { userPayload: { resolvedListing: { categoryPriorityEvidenceSources: [{ source: 'Part Fitment', evidence }] } } };
 const decision = { resolved: true, make: 'Ford', model: 'Fusion', yearRange: '2010-2012', source: 'Part Fitment', evidence: 'Fits 2010-2012 Ford Fusion temperature control', reason: 'Current title identifies Fusion.' };
+
+test('valid vehicle evidence does not require duplicate explanatory reason text', () => {
+  assert.equal(resolveVehicleDecision({ ...decision, reason: null }, prompt,
+    '2010-2012 Ford Fusion Control 123').verified, true);
+});
+
+test('a resolved structured make can complete cited fitment rows that omit their make', () => {
+  const row = { id: 'row-1', startYear: 2017, endYear: 2019, evidence: '2017-2019 Acadia roof console' };
+  const artifact = { userPayload: { canonicalListingContext: { vehicle: {
+    sourceFields: { make: 'GMC', model: 'Acadia' }
+  } }, resolvedListing: { categoryPriorityEvidenceSources: [{ id: 'brand', source: 'Item Specifics:Brand', evidence: 'GMC' }],
+    titleFitmentCandidates: { candidates: [row], eligibleCandidates: [row] } } } };
+  const selected = { resolved: true, make: 'GMC', model: 'Acadia', yearRange: '2017-2019',
+    evidenceIds: ['row-1'], source: 'row-1', reason: 'Selected application.' };
+  assert.equal(resolveVehicleDecision(selected, artifact, '2017-2019 GMC Acadia Console 123').verified, true);
+  assert.equal(resolveVehicleDecision({ ...selected, make: 'Ford' }, artifact,
+    '2017-2019 Ford Acadia Console 123').verified, false);
+});
 test('vehicle decision accepts a supported application and rejects mixed vehicles and years', () => {
   assert.equal(resolveVehicleDecision(decision, prompt, '2010-2012 Ford Fusion Control 123').verified, true);
   for (const changes of [{ make: 'Mercury' }, { yearRange: '2010-2013' }, { resolved: false }]) {
@@ -18,6 +36,46 @@ test('vehicle decision accepts a supported application and rejects mixed vehicle
 test('citation cannot bridge different applications or omit the selected identity from the title', () => {
   assert.equal(resolveVehicleDecision({ ...decision, make: 'Mercury', evidence }, prompt, '2010-2012 Mercury Fusion Control 123').verified, false);
   assert.equal(resolveVehicleDecision(decision, prompt, '2010-2012 Mercury Fusion Control 123').verified, false);
+});
+
+test('vehicle identity accepts an equivalent two-digit advertised year range in the title', () => {
+  const result = resolveVehicleDecision(
+    decision,
+    prompt,
+    '10-12 Ford Fusion Control 123'
+  );
+
+  assert.equal(result.verified, true);
+});
+
+test('existing-title advertised range is trusted when Part Fitment is unavailable and the canonical tuple agrees', () => {
+  const artifact = { userPayload: {
+    canonicalListingContext: { vehicle: {
+      allowedYearScopes: ['2008-2011'],
+      sourceFields: { make: 'Ford', model: 'TAURUS' }
+    } },
+    resolvedListing: {
+      categoryPriorityEvidenceSources: [
+        { id: 'evidence-001', source: 'Current eBay', evidence: 'Engine 3.5L Fits 08-11 TAURUS 1608456' },
+        { id: 'evidence-002', source: 'Item Specifics', evidence: 'FORD' }
+      ],
+      titleEvidence: { currentTitleYearFallback: {
+        value: '2008-2011', source: 'currentEbay', useOnlyWhenPartFitmentUnavailable: true
+      } },
+      titleFitmentCandidates: { status: 'NO_PARSEABLE_PART_FITMENT', resolution: 'UNAVAILABLE', candidates: [],
+        eligibleCandidates: [], advertisedYearScope: { yearRange: '2008-2011' } }
+    }
+  } };
+  const selected = { resolved: true, make: 'Ford', model: 'Taurus', yearRange: '2008-2011',
+    evidenceIds: ['evidence-001', 'evidence-002'], source: 'existing title and item specifics',
+    evidence: 'Engine 3.5L Fits 08-11 TAURUS 1608456', reason: 'Preserved advertised scope.' };
+
+  assert.equal(resolveVehicleDecision(selected, artifact,
+    '2008-2011 Ford Taurus Engine 3.5L 1608456').verified, true);
+  assert.equal(resolveVehicleDecision({ ...selected, yearRange: '2007-2011' }, artifact,
+    '2007-2011 Ford Taurus Engine 3.5L 1608456').verified, false);
+  assert.equal(resolveVehicleDecision({ ...selected, model: 'Escape' }, artifact,
+    '2008-2011 Ford Escape Engine 3.5L 1608456').verified, false);
 });
 
 test('rejected vehicle decisions identify the failed evidence boundary for correction', () => {

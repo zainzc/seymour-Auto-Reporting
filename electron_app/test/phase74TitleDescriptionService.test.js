@@ -6,121 +6,42 @@ const path = require('node:path');
 
 const {
   applyAcceptedRuntimeTitle,
-  buildAirbagTitleLockUpdate,
   runtimeOutputFailure,
+  runtimeWritebackState,
   shouldSkipEnrichedListing,
   runPhase74TitleDescription
 } = require('../src/services/phase74TitleDescriptionService');
+const { createRunSnapshotLoader } = require('../src/services/phase74TitleDescriptionService');
 const AirtableService = require('../src/services/airtableService');
 const AirtableSchemaService = require('../src/services/airtableSchemaService');
 
-test('airbag title lock is triggered only by the source Title field', () => {
-  const locked = buildAirbagTitleLockUpdate({
-    Title: '2009 Nissan Altima Air Bag Control Module 1569517',
-    'Item Title': 'Existing generated title',
-    'Item Description': 'Existing description'
-  });
-
-  assert.deepEqual(locked, {
-    matched: true,
-    fields: {
-      'Title Review Status': 'Airbag - Locked',
-      'Title Review Reason': 'Airbag title locked',
-      'Title Review Notes': 'Source Title identifies an airbag; Phase 7.4 left title and description unchanged.'
-    }
-  });
-  assert.equal(Object.hasOwn(locked.fields, 'Title'), false);
-  assert.equal(Object.hasOwn(locked.fields, 'Item Title'), false);
-  assert.equal(Object.hasOwn(locked.fields, 'Item Description'), false);
+test('a run uses one detached UI snapshot even when the backing configuration changes', async () => {
+  let calls = 0;
+  const config = { metadata: { configurationDigest: 'first' } };
+  const load = createRunSnapshotLoader(async () => { calls++; return config; });
+  const first = await load({ listing: { recordId: 'a' } });
+  config.metadata.configurationDigest = 'second';
+  const second = await load({ listing: { recordId: 'b' } });
+  assert.equal(calls, 1);
+  assert.equal(first, second);
+  assert.equal(second.metadata.configurationDigest, 'first');
 });
 
-test('airbag in generated Item Title alone does not activate the source-title lock', () => {
-  assert.equal(buildAirbagTitleLockUpdate({
-    Title: '2009 Nissan Altima Control Module 1569517',
-    'Item Title': '2009 Nissan Altima Air Bag Control Module 1569517'
-  }), null);
+test('description failure preserves an independently accepted title for writeback', () => {
+  const result = { decision: { decision: 'ACCEPT_CANDIDATE' },
+    output: { title: '2014 Buick Transmission 123', description: '', reviewStatus: 'Completed' } };
+  assert.deepEqual(runtimeWritebackState(result), { failure: 'description_missing', descriptionOnlyFailure: true });
+  const fields = {};
+  assert.equal(applyAcceptedRuntimeTitle(fields, { Title: 'Source title', 'Item Description': 'Existing description' }, result), true);
+  assert.deepEqual(fields, { 'Item Title': '2014 Buick Transmission 123' });
+  assert.equal(runtimeWritebackState({ decision: { decision: 'ACCEPT_CANDIDATE' },
+    output: { title: '', description: '' } }).descriptionOnlyFailure, false);
 });
 
-test('airbag lock skips enriched listings without calling AI or changing title content', async () => {
-  const originalFetchAllRecords = AirtableService.prototype.fetchAllRecords;
-  const originalRequest = AirtableService.prototype.request;
-  const originalListTables = AirtableSchemaService.prototype.listTables;
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phase74-airbag-lock-'));
-  const patches = [];
-  let masterFetches = 0;
-  let runtimeCalls = 0;
-  const listing = {
-    id: 'recAirbagLock',
-    fields: {
-      'IPN (Interchange Part Number)': '1569517',
-      Title: '2009 Nissan Altima Air Bag Control Module 1569517',
-      'Item Title': 'Existing generated title 1569517',
-      'Item Description': 'Existing generated description',
-      'Title Review Status': 'Completed',
-      'Title Review Reason': '',
-      'Title Review Notes': ''
-    }
-  };
-
-  AirtableService.prototype.fetchAllRecords = async tableName => {
-    assert.equal(tableName, 'Listings');
-    return [listing];
-  };
-  AirtableService.prototype.request = async (method, url, options = {}) => {
-    if (method === 'GET') {
-      masterFetches += 1;
-      return { records: [] };
-    }
-    if (method === 'PATCH') patches.push(options.data);
-    return {};
-  };
-  AirtableSchemaService.prototype.listTables = async () => [{
-    id: 'tblListings',
-    name: 'Listings',
-    fields: [
-      { name: 'Item Title' },
-      { name: 'Item Description' },
-      { name: 'Title Review Status' },
-      { name: 'Title Review Reason' },
-      { name: 'Title Review Notes' }
-    ]
-  }];
-
-  try {
-    const summary = await runPhase74TitleDescription({
-      airtableToken: 'test-token',
-      airtableBaseId: 'test-base',
-      phase74ListingsTable: 'Listings',
-      airtableMasterTable: 'Master',
-      openaiApiKey: 'test-key',
-      phase74AiRequestLogDirectory: tempDir,
-      phase74LogAiPayload: false,
-      titleOptimizationRuntimeService: {
-        async run() {
-          runtimeCalls += 1;
-          throw new Error('Airbag-locked listing must not call AI');
-        }
-      }
-    });
-
-    assert.equal(runtimeCalls, 0);
-    assert.equal(masterFetches, 0);
-    assert.equal(summary.titleReviewAirbagLocked, 1);
-    assert.equal(patches.length, 1);
-    assert.deepEqual(patches[0].records, [{
-      id: 'recAirbagLock',
-      fields: {
-        'Title Review Status': 'Airbag - Locked',
-        'Title Review Reason': 'Airbag title locked',
-        'Title Review Notes': 'Source Title identifies an airbag; Phase 7.4 left title and description unchanged.'
-      }
-    }]);
-  } finally {
-    AirtableService.prototype.fetchAllRecords = originalFetchAllRecords;
-    AirtableService.prototype.request = originalRequest;
-    AirtableSchemaService.prototype.listTables = originalListTables;
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  }
+test('airbag titles use the normal Phase 7.4 pipeline instead of a source-title lock', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/services/phase74TitleDescriptionService.js'), 'utf8');
+  assert.doesNotMatch(source, /buildAirbagTitleLockUpdate|isAirbagSourceTitle|Airbag safety lock/);
+  assert.doesNotMatch(source, /TITLE_REVIEW_STATUS_AIRBAG_LOCKED/);
 });
 
 test('explicit IPN runs retry Needs Review rows without reprocessing completed rows', () => {

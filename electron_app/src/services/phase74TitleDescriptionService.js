@@ -4,7 +4,18 @@ const Phase4AiEvaluatorService = require('./phase4AiEvaluatorService');
 const { asIdentitySet, isPublishedIdentity } = require('./phase5IdentityService');
 const { isManualOverrideForField: isManualOverrideFromGovernance } = require('./phase5GovernanceService');
 const { runTitleOptimizationRuntime } = require('./titleOptimizationRuntimeService');
-const { createPhase74AiRequestLog } = require('./phase74AiRequestLog');
+const { createPhase74AiRequestLog, recordPersistence } = require('./phase74AiRequestLog');
+
+function createRunSnapshotLoader(loader) {
+  let snapshot;
+  return input => {
+    if (!snapshot) snapshot = Promise.resolve().then(() => {
+      if (typeof loader !== 'function') throw new Error('Runtime snapshot loader is not configured.');
+      return loader(input);
+    }).then(value => JSON.parse(JSON.stringify(value)));
+    return snapshot;
+  };
+}
 
 const DEFAULT_LISTINGS_TABLE = 'eBay Listings (API)';
 const DEFAULT_MASTER_TABLE = 'Master Parts Table';
@@ -53,7 +64,6 @@ const NOISY_ITEM_SPECIFIC_VALUES = new Set([
 
 const TITLE_REVIEW_STATUS_COMPLETED = 'Completed';
 const TITLE_REVIEW_STATUS_NEEDS_REVIEW = 'Needs Review';
-const TITLE_REVIEW_STATUS_AIRBAG_LOCKED = 'Airbag - Locked';
 const TITLE_REVIEW_STATUS_MANUAL_OVERRIDE = 'Skipped - Manual Override';
 
 function normalizeText(value) {
@@ -84,6 +94,13 @@ function runtimeOutputFailure(runtimeResult = {}, descriptionManualOverride = fa
     !normalizeText(output.description)
   ) return 'description_missing';
   return null;
+}
+
+function runtimeWritebackState(runtimeResult = {}, descriptionManualOverride = false) {
+  const failure = runtimeOutputFailure(runtimeResult, descriptionManualOverride);
+  return { failure, descriptionOnlyFailure: failure === 'description_missing' &&
+    Boolean(normalizeText(runtimeResult.output?.title)) &&
+    ['ACCEPT_CANDIDATE', 'NEEDS_REVIEW', 'RETAIN_EXISTING'].includes(runtimeResult.decision?.decision) };
 }
 
 function decodeHtmlEntities(value = '') {
@@ -811,24 +828,6 @@ function addFieldIfChanged(writeFields = {}, existingFields = {}, fieldName = ''
   return true;
 }
 
-function isAirbagSourceTitle(fields = {}) {
-  return isAirbagTitleEvidence(getFieldValueByName(fields, LISTING_LEGACY_TITLE_FIELD));
-}
-
-function buildAirbagTitleLockUpdate(fields = {}) {
-  if (!isAirbagSourceTitle(fields)) return null;
-  const writeFields = {};
-  addFieldIfChanged(writeFields, fields, LISTING_TITLE_REVIEW_STATUS_FIELD, TITLE_REVIEW_STATUS_AIRBAG_LOCKED);
-  addFieldIfChanged(writeFields, fields, LISTING_TITLE_REVIEW_REASON_FIELD, 'Airbag title locked');
-  addFieldIfChanged(
-    writeFields,
-    fields,
-    LISTING_TITLE_REVIEW_NOTES_FIELD,
-    'Source Title identifies an airbag; Phase 7.4 left title and description unchanged.'
-  );
-  return { matched: true, fields: writeFields };
-}
-
 function applyAcceptedRuntimeTitle(writeFields = {}, existingFields = {}, runtimeResult = {}) {
   const decision = runtimeResult?.decision?.decision;
   const reviewStatus = normalizeText(runtimeResult?.output?.reviewStatus);
@@ -909,6 +908,7 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
   if (!openaiApiKey) throw new Error('Missing OpenAI API key for Phase 7.4.');
 
   let aiRequestLog;
+  const loadRunSnapshot = createRunSnapshotLoader(options.titleOptimizationRuntimeLoadSnapshot);
   try {
     aiRequestLog = createPhase74AiRequestLog(options.phase74AiRequestLogDirectory
       ? { directory: options.phase74AiRequestLogDirectory } : {});
@@ -960,6 +960,7 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
     listingFieldsCreated: 0,
     titleGenerated: 0,
     descriptionGenerated: 0,
+    descriptionFailures: 0,
     shortDescriptionWritten: 0,
     skippedAlreadyEnriched: 0,
     skippedManualOverride: 0,
@@ -967,7 +968,6 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
     aiFailures: 0,
     titleReviewCompleted: 0,
     titleReviewNeedsReview: 0,
-    titleReviewAirbagLocked: 0,
     titleReviewManualOverride: 0,
     titleReviewWritten: 0,
     writesAttempted: 0,
@@ -1071,11 +1071,6 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
       continue;
     }
 
-    if (isAirbagSourceTitle(fields)) {
-      rowsForGeneration.push(row);
-      continue;
-    }
-
     if (shouldSkipEnrichedListing(fields, testIpnSet.size > 0)) {
       summary.skippedAlreadyEnriched += 1;
       continue;
@@ -1088,7 +1083,7 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
   const neededIpns = [];
   for (const row of rowsForGeneration) {
     const ipn = normalizeIpn(row?.fields?.[LISTING_IPN_FIELD]);
-    if (!ipn || isAirbagSourceTitle(row?.fields || {})) continue;
+    if (!ipn) continue;
     neededIpns.push(ipn);
   }
 
@@ -1158,26 +1153,6 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
     processedEligible += 1;
     if (maxListings > 0 && processedEligible > maxListings) break;
 
-    const airbagLock = buildAirbagTitleLockUpdate(fields);
-    if (airbagLock) {
-      summary.titleReviewAirbagLocked += 1;
-      if (Object.hasOwn(airbagLock.fields, LISTING_TITLE_REVIEW_STATUS_FIELD)) {
-        summary.titleReviewWritten += 1;
-      }
-      if (Object.keys(airbagLock.fields).length > 0) {
-        updates.push({ id: row.id, fields: airbagLock.fields });
-      } else {
-        summary.skippedNoChange += 1;
-      }
-      emitProgress(progressCallback, {
-        stage: 'phase74_generate',
-        percent: Math.min(88, 20 + Math.floor(((i + 1) / Math.max(1, rowsForGeneration.length)) * 68)),
-        counts: summary,
-        message: `Airbag safety lock for listing ${i + 1}/${rowsForGeneration.length} (IPN '${ipn}'); title generation skipped.`
-      });
-      continue;
-    }
-
     const master = masterByIpn.get(ipn);
     if (!master) {
       summary.masterMissing += 1;
@@ -1234,7 +1209,7 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
           ]
         },
         dependencies: {
-          loadSnapshot: options.titleOptimizationRuntimeLoadSnapshot,
+          loadSnapshot: loadRunSnapshot,
           executeAi: ({ promptArtifact, listing }) => aiService.generateTitleAndDescriptionFromRuntimePrompt(promptArtifact, listing, { singleAttempt: true }),
           reviewTitleFitment: input => aiService.reviewTitleFitment(input)
         }
@@ -1250,7 +1225,8 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
     if (aiRequestLog) {
       try {
         aiRequestLog.append({ event: 'result', kind: 'runtime-result', listing: { recordId: row.id, ipn },
-          result: { status: runtimeResult.status, decision: runtimeResult.decision,
+          result: { status: runtimeResult.status, configuration: runtimeResult.configuration,
+            promptMetadata: runtimeResult.promptMetadata, decision: runtimeResult.decision,
             output: runtimeResult.output, attempts: runtimeResult.attempts,
             fitmentReview: runtimeResult.fitmentReview, ruleDecision: runtimeResult.ruleDecision,
             errors: runtimeResult.errors } });
@@ -1300,8 +1276,16 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
     let nextReviewReason = normalizeText(runtimeResult.output.reviewReason);
     let nextReviewNotes = normalizeText(runtimeResult.output.reviewNotes);
 
-    const outputFailure = runtimeOutputFailure(runtimeResult, descriptionManualOverride);
-    if (outputFailure) {
+    const { failure: outputFailure, descriptionOnlyFailure } = runtimeWritebackState(runtimeResult, descriptionManualOverride);
+    if (descriptionOnlyFailure) {
+      summary.descriptionFailures += 1;
+      summary.aiFailures += 1;
+      const message = `ipn='${ipn}' description generation failed; title decision preserved and existing description unchanged.`;
+      if (summary.errors.length < sampleLimit) summary.errors.push(message);
+      nextReviewNotes = compactText(`${nextReviewNotes} Description generation failed; existing description preserved.`, 240);
+      console.warn(`[Phase7.4] ${message}`);
+    }
+    if (outputFailure && !descriptionOnlyFailure) {
       const writeFields = {};
       addFieldIfChanged(writeFields, fields, LISTING_TITLE_REVIEW_STATUS_FIELD, TITLE_REVIEW_STATUS_NEEDS_REVIEW);
       addFieldIfChanged(writeFields, fields, LISTING_TITLE_REVIEW_REASON_FIELD, 'ai_blank_output');
@@ -1381,7 +1365,6 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
 
     if (nextReviewStatus === TITLE_REVIEW_STATUS_COMPLETED) summary.titleReviewCompleted += 1;
     if (nextReviewStatus === TITLE_REVIEW_STATUS_NEEDS_REVIEW) summary.titleReviewNeedsReview += 1;
-    if (nextReviewStatus === TITLE_REVIEW_STATUS_AIRBAG_LOCKED) summary.titleReviewAirbagLocked += 1;
     if (nextReviewStatus === TITLE_REVIEW_STATUS_MANUAL_OVERRIDE) summary.titleReviewManualOverride += 1;
 
     if (Object.keys(writeFields).length === 0) {
@@ -1437,8 +1420,10 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
         }
       });
       summary.writesSucceeded += batch.length;
+      recordPersistence(aiRequestLog, batch, 'SUCCEEDED');
     } catch (error) {
       summary.writeFailures += batch.length;
+      recordPersistence(aiRequestLog, batch, 'FAILED', error);
       if (summary.errors.length < sampleLimit) {
         summary.errors.push(`write batch failed: ${error.message}`);
       }
@@ -1470,10 +1455,11 @@ async function runPhase74TitleDescription(options = {}, progressCallback = () =>
 }
 
 module.exports = {
+  createRunSnapshotLoader,
   runPhase74TitleDescription,
   applyAcceptedRuntimeTitle,
-  buildAirbagTitleLockUpdate,
   runtimeOutputFailure,
+  runtimeWritebackState,
   shouldSkipEnrichedListing
 };
 

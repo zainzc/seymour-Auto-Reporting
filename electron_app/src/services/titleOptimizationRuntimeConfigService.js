@@ -1,3 +1,5 @@
+const crypto = require('node:crypto');
+
 const SECTION_ORDER = Object.freeze([
   'sourceFields',
   'sourcePriority',
@@ -147,6 +149,22 @@ function configurationVersion(systemRules = []) {
   return rule?.version || null;
 }
 
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (value && typeof value === 'object') {
+    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function configurationDigest(sections = {}) {
+  const activeConfiguration = Object.fromEntries(SECTION_ORDER.map(section => [
+    section,
+    sections[section]?.available === false ? null : sections[section]?.items || []
+  ]));
+  return crypto.createHash('sha256').update(stableJson(activeConfiguration)).digest('hex');
+}
+
 function createUnavailableSection(section, error) {
   return {
     name: section,
@@ -211,6 +229,7 @@ function createTitleOptimizationRuntimeConfigService(loaders = {}, options = {})
       metadata: {
         loadedAt: now(),
         configurationVersion: configurationVersion(systemRules),
+        configurationDigest: configurationDigest(sections),
         lastUpdated: latestTimestamp(values),
         sectionOrder: [...SECTION_ORDER],
         editableSectionOrder: [...EDITABLE_SECTION_ORDER]

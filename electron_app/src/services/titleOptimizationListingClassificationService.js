@@ -5,12 +5,13 @@ function normalizeText(value) {
 }
 
 const PREFIX_FAMILIES = Object.freeze({
-  300: 'engine'
+  300: 'engine',
+  400: 'transmission'
 });
 
 function familyFromPartIdentity(value) {
   const text = normalizeText(value);
-  if (/^(?:(?:automatic|manual)\s+)?(?:transmission|transaxle)(?:\s+assembly)?$/i.test(text)) return 'transmission';
+  if (/^(?:(?:automatic|manual)\s+)?(?:transmissions?|transaxles?)(?:\s+assembly)?$/i.test(text)) return 'transmission';
   return null;
 }
 

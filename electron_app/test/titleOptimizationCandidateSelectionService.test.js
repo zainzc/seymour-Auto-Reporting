@@ -1,0 +1,590 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { selectTitleCandidate } = require('../src/services/titleOptimizationCandidateSelectionService');
+
+function input(overrides = {}) {
+  return {
+    titleCandidateContractVersion: 1,
+    selectedApplication: { id: 'identity-1', evidenceIds: ['evidence-1'] },
+    materialQualifiers: [{ id: 'mq-1', detail: 'Window Switch',
+      disposition: 'REQUIRED', evidenceIds: ['evidence-1'] }],
+    optionalFacts: [{ id: 'of-1', evidenceIds: ['evidence-1'] }],
+    restrictedTermDecisions: [],
+    finalDisposition: 'COMPLETED',
+    blockingIssues: [],
+    titleCandidates: [
+      { level: 'PREFERRED', title: '2014 Buick Lacrosse Window Switch Premium 12345', characterCount: 48,
+        selectedApplicationId: 'identity-1', includedMaterialQualifierIds: ['mq-1'],
+        requiredMaterialRepresentations: [{ id: 'mq-1', text: 'Window Switch' }],
+        includedOptionalFactIds: ['of-1'], restrictedTermDecisionIds: [] },
+      { level: 'COMPACT', title: '2014 Buick Lacrosse Window Switch 12345', characterCount: 41,
+        selectedApplicationId: 'identity-1', includedMaterialQualifierIds: ['mq-1'],
+        requiredMaterialRepresentations: [{ id: 'mq-1', text: 'Window Switch' }],
+        includedOptionalFactIds: [], restrictedTermDecisionIds: [] },
+      { level: 'MINIMUM_SAFE', title: '2014 Buick Lacrosse Window Switch 12345', characterCount: 40,
+        selectedApplicationId: 'identity-1', includedMaterialQualifierIds: ['mq-1'],
+        requiredMaterialRepresentations: [{ id: 'mq-1', text: 'Window Switch' }],
+        includedOptionalFactIds: [], restrictedTermDecisionIds: [] }
+    ],
+    ...overrides
+  };
+}
+
+const source = { resolved: { fields: { sku: { resolvedValue: '12345' } } } };
+const prompt = { userPayload: { resolvedListing: {
+  categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'supported' }]
+} } };
+
+test('selects preferred candidate when it passes mechanical contracts', () => {
+  const result = selectTitleCandidate(input(), {}, source, prompt);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedLevel, 'PREFERRED');
+  assert.equal(result.generatedTitle, '2014 Buick Lacrosse Window Switch Premium 12345');
+});
+
+test('selects compact candidate when preferred exceeds 80 characters', () => {
+  const aiResult = input();
+  aiResult.titleCandidates[0].title = `${'A'.repeat(75)} 12345`;
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.selectedLevel, 'COMPACT');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(item => item.checkId === 'length-80'), true);
+});
+
+test('rejects a candidate missing a required material qualifier reference', () => {
+  const aiResult = input();
+  aiResult.titleCandidates[0].includedMaterialQualifierIds = [];
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.selectedLevel, 'COMPACT');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(item => item.checkId === 'material-coverage'), true);
+});
+
+test('rejects a candidate that references a required qualifier but omits its exact title representation', () => {
+  const aiResult = input();
+  aiResult.titleCandidates[0].title = '2014 Buick Lacrosse Premium Control 12345';
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.selectedLevel, 'COMPACT');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(item =>
+    item.checkId === 'material-representation-missing'), true);
+});
+
+test('accepts candidate-specific concise wording for the same required semantic fact', () => {
+  const aiResult = input();
+  aiResult.materialQualifiers[0].detail = 'Automatic Transmission';
+  aiResult.titleCandidates[0].title = `${'A'.repeat(75)} 12345`;
+  aiResult.titleCandidates[0].requiredMaterialRepresentations[0].text = 'Automatic Transmission';
+  aiResult.titleCandidates[1].title = '2014 Buick Lacrosse Window Switch AT 12345';
+  aiResult.titleCandidates[1].requiredMaterialRepresentations[0].text = 'AT';
+  aiResult.titleCandidates[2].title = '2014 Buick Lacrosse Window Switch Auto Trans 12345';
+  aiResult.titleCandidates[2].requiredMaterialRepresentations[0].text = 'Auto Trans';
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.selectedLevel, 'COMPACT');
+  assert.equal(result.candidateEvaluations[1].failedChecks.length, 0);
+});
+
+test('rejects incomplete candidate representation IDs', () => {
+  const aiResult = input();
+  aiResult.titleCandidates[0].requiredMaterialRepresentations = [];
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.selectedLevel, 'COMPACT');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(item =>
+    item.checkId === 'material-representation-coverage'), true);
+});
+
+test('accepts an optional material qualifier ID in candidate audit metadata', () => {
+  const aiResult = input();
+  aiResult.materialQualifiers.push({ id: 'mq-optional', detail: 'ECM', disposition: 'OPTIONAL',
+    evidenceIds: ['evidence-1'] });
+  aiResult.titleCandidates[0].includedMaterialQualifierIds.push('mq-optional');
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedLevel, 'PREFERRED');
+});
+
+test('accepts repeated identical representation metadata but rejects conflicting duplicate wording', () => {
+  const identical = input();
+  identical.titleCandidates[0].requiredMaterialRepresentations.push({ id: 'mq-1', text: 'Window Switch' });
+  const accepted = selectTitleCandidate(identical, {}, source, prompt);
+  assert.equal(accepted.selectedLevel, 'PREFERRED');
+
+  const conflicting = input();
+  conflicting.titleCandidates[0].requiredMaterialRepresentations.push({ id: 'mq-1', text: 'Window Control' });
+  const rejected = selectTitleCandidate(conflicting, {}, source, prompt);
+  assert.equal(rejected.selectedLevel, 'COMPACT');
+  assert.equal(rejected.candidateEvaluations[0].failedChecks.some(item =>
+    item.checkId === 'material-representation-conflict'), true);
+});
+
+test('rejects an unknown material qualifier ID in candidate audit metadata', () => {
+  const aiResult = input();
+  aiResult.titleCandidates[0].includedMaterialQualifierIds.push('invented-material');
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.selectedLevel, 'COMPACT');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(item =>
+    item.checkId === 'unknown-material-qualifier'), true);
+});
+
+test('rejects malformed SKU without rewriting the candidate', () => {
+  const aiResult = input();
+  aiResult.titleCandidates[0].title = '2014 Buick Lacrosse 12345 Window Switch';
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.selectedLevel, 'COMPACT');
+  assert.equal(result.candidateEvaluations[0].title, '2014 Buick Lacrosse 12345 Window Switch');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(item => item.checkId === 'sku-placement'), true);
+});
+
+test('uses minimum safe candidate as review draft when every candidate fails', () => {
+  const aiResult = input({ finalDisposition: 'NEEDS_REVIEW', blockingIssues: [{ code: 'CONFLICT', detail: 'Confirm fitment.' }] });
+  for (const candidate of aiResult.titleCandidates) candidate.title = `${'X'.repeat(81)} 12345`;
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.reviewDraft, aiResult.titleCandidates[2].title);
+  assert.equal(result.selectedLevel, null);
+});
+
+test('deduplicates the same failed contract check across all three candidates', () => {
+  const aiResult = input();
+  for (const candidate of aiResult.titleCandidates) {
+    candidate.requiredMaterialRepresentations[0].text = 'Missing Required Detail';
+  }
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.failedChecks.filter(check =>
+    check.checkId === 'material-representation-missing').length, 1);
+});
+
+test('supports the configured 257 hash SKU suffix', () => {
+  const aiResult = input();
+  aiResult.titleCandidates.forEach(candidate => { candidate.title = candidate.title.replace(/12345$/, '#12345'); });
+  const result = selectTitleCandidate(aiResult, { listingContext: { ipnPrefix: '257' } }, source, prompt);
+  assert.equal(result.selectedLevel, 'PREFERRED');
+});
+
+test('rejects a restricted-term candidate without verified supplied evidence', () => {
+  const aiResult = input({ restrictedTermDecisions: [{ id: 'rt-1', term: 'Tested', used: true,
+    evidenceVerified: false, evidenceIds: [] }] });
+  aiResult.titleCandidates[0].title = '2014 Buick Lacrosse Tested Window Switch 12345';
+  aiResult.titleCandidates[0].restrictedTermDecisionIds = ['rt-1'];
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.selectedLevel, 'COMPACT');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(item =>
+    item.checkId === 'restricted-term-evidence'), true);
+});
+
+test('rejects selected application evidence IDs that were not supplied', () => {
+  const aiResult = input();
+  aiResult.selectedApplication.evidenceIds = ['invented-evidence'];
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.candidateEvaluations.every(item => item.failedChecks.some(check =>
+    check.checkId === 'selected-application-evidence')), true);
+});
+
+test('rejects invented material and optional evidence IDs', () => {
+  const aiResult = input();
+  aiResult.materialQualifiers[0].evidenceIds = ['rule-id-not-evidence'];
+  aiResult.optionalFacts[0].evidenceIds = ['rule-id-not-evidence'];
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(check => check.checkId === 'material-evidence'), true);
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(check => check.checkId === 'optional-evidence'), true);
+});
+
+test('requires a verified decision when a configured evidence-check term appears', () => {
+  const aiResult = input();
+  aiResult.titleCandidates[0].title = '2014 Buick Lacrosse Tested Window Switch 12345';
+  const rules = { restrictedTerms: { rules: [{ id: 'rule-tested', term: 'Tested', ruleType: 'requires-authorization' }] } };
+  const result = selectTitleCandidate(aiResult, rules, source, prompt);
+  assert.equal(result.selectedLevel, 'COMPACT');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(check => check.checkId === 'missing-restricted-decision'), true);
+});
+
+test('rejects a compact candidate that introduces a new optional fact', () => {
+  const aiResult = input();
+  aiResult.titleCandidates[0].includedOptionalFactIds = [];
+  aiResult.titleCandidates[1].includedOptionalFactIds = ['of-1'];
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.candidateEvaluations[1].failedChecks.some(check => check.checkId === 'optional-progression'), true);
+});
+
+test('binds RETAIN_EXISTING candidates to the exact existing title', () => {
+  const aiResult = input({ titleAction: 'RETAIN_EXISTING' });
+  const retainedSource = { resolved: { fields: { sku: { resolvedValue: '12345' } } },
+    normalized: { fields: { existingTitle: { value: '2014 Buick Lacrosse Window Switch 12345' } } } };
+  const result = selectTitleCandidate(aiResult, {}, retainedSource, prompt);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.candidateEvaluations.some(item => item.failedChecks.some(check =>
+    check.checkId === 'retain-existing-mismatch')), true);
+});
+
+test('non-257 SKU rejects a hash-prefixed suffix', () => {
+  const aiResult = input();
+  aiResult.titleCandidates[0].title = '2014 Buick Lacrosse Window Switch #12345';
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.selectedLevel, 'COMPACT');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(check => check.checkId === 'sku-placement'), true);
+});
+
+test('accepts supplied explicit side evidence as material evidence', () => {
+  const aiResult = input();
+  aiResult.materialQualifiers[0].evidenceIds = ['side-evidence-001'];
+  const sidePrompt = { userPayload: { resolvedListing: {
+    categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'supported' }]
+  }, requiredDecisionCoverage: { explicitSideEvidence: [
+    { id: 'side-evidence-001', source: 'Item Specifics', value: 'Driver Left' }
+  ] } } };
+  const result = selectTitleCandidate(aiResult, {}, source, sidePrompt);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedLevel, 'PREFERRED');
+});
+
+test('unused restricted-term audit references do not block a title without the term', () => {
+  const aiResult = input({ restrictedTermDecisions: [{ id: 'rt-unused', term: 'HVAC', used: false,
+    evidenceVerified: false, evidenceIds: [] }] });
+  aiResult.titleCandidates.forEach(candidate => { candidate.restrictedTermDecisionIds = ['rt-unused']; });
+  const rules = { restrictedTerms: { rules: [
+    { id: 'rule-hvac', term: 'HVAC', ruleType: 'requires-authorization' }
+  ] } };
+  const result = selectTitleCandidate(aiResult, rules, source, prompt);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedLevel, 'PREFERRED');
+});
+
+test('runtime count is authoritative when AI reports an incorrect over-limit count', () => {
+  const aiResult = input({ finalDisposition: 'NEEDS_REVIEW', blockingIssues: [
+    { code: 'LENGTH_LIMIT', detail: 'AI counted 86 characters.', evidenceIds: [] }
+  ] });
+  aiResult.titleCandidates[0].characterCount = 86;
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedLevel, 'PREFERRED');
+});
+
+test('a genuine non-length blocker still requires review', () => {
+  const aiResult = input({ finalDisposition: 'NEEDS_REVIEW', blockingIssues: [
+    { code: 'SOURCE_CONFLICT', detail: 'Left and right sources conflict.', evidenceIds: ['evidence-1'] }
+  ] });
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.selectedLevel, 'PREFERRED');
+});
+
+test('unused optional qualifier evidence metadata does not block candidates', () => {
+  const aiResult = input();
+  aiResult.materialQualifiers.push({ id: 'mq-optional', detail: 'Color Black', disposition: 'OPTIONAL',
+    evidenceIds: ['audit-id-not-supplied'] });
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedLevel, 'PREFERRED');
+});
+
+test('an audit qualifier ID is not accepted as a supplied evidence ID', () => {
+  const aiResult = input();
+  aiResult.materialQualifiers[0].evidenceIds = ['existing-title-qualifier-001'];
+  const auditPrompt = { userPayload: { resolvedListing: {
+    categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'supported' }]
+  }, requiredDecisionCoverage: { explicitExistingTitleQualifiers: [
+    { id: 'existing-title-qualifier-001', evidenceId: 'evidence-1', value: 'Driver Left' }
+  ] } } };
+  const result = selectTitleCandidate(aiResult, {}, source, auditPrompt);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(check => check.checkId === 'material-evidence'), true);
+});
+
+test('rejects candidates that narrow a supported preferred advertised year scope', () => {
+  const aiResult = input();
+  aiResult.selectedApplication.yearRange = '2005';
+  const yearPrompt = { userPayload: {
+    resolvedListing: {
+      categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'supported' }]
+    },
+    canonicalListingContext: { vehicle: {
+      allowedYearScopes: ['2003', '2005-2006'],
+      preferredYearScope: '2005-2006'
+    } }
+  } };
+  const result = selectTitleCandidate(aiResult, {}, source, yearPrompt);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.candidateEvaluations.every(item => item.failedChecks.some(check =>
+    check.checkId === 'preferred-year-scope')), true);
+});
+
+test('allows an advertised year choice when no preferred scope is established', () => {
+  const aiResult = input();
+  aiResult.selectedApplication.yearRange = '2005';
+  const yearPrompt = { userPayload: {
+    resolvedListing: {
+      categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'supported' }]
+    },
+    canonicalListingContext: { vehicle: {
+      allowedYearScopes: ['2003', '2005-2006'],
+      preferredYearScope: null
+    } }
+  } };
+  const result = selectTitleCandidate(aiResult, {}, source, yearPrompt);
+  assert.equal(result.status, 'selected');
+});
+
+function inputV2(overrides = {}) {
+  return {
+    titleCandidateContractVersion: 2,
+    titleAction: 'REWRITE',
+    selectedApplication: { id: 'identity-1', yearRange: '2014', evidenceIds: ['evidence-1'] },
+    requiredFacts: [{ id: 'rf-1', detail: 'Driver Left', titleText: 'Driver Left',
+      protectedTokens: ['Driver Left'], evidenceIds: ['evidence-1'] }],
+    optionalFacts: [
+      { id: 'of-1', detail: 'MPN 9060216', evidenceIds: ['evidence-1'], buyerValueRank: 1 },
+      { id: 'of-2', detail: 'Black', evidenceIds: ['evidence-1'], buyerValueRank: 3 }
+    ],
+    restrictedTermDecisions: [], finalDisposition: 'COMPLETED', blockingIssues: [],
+    titleCandidates: [
+      { level: 'BEST', title: '2014 Buick Lacrosse Driver Left Window Switch MPN 9060216 12345', characterCount: 64,
+        selectedApplicationId: 'identity-1', includedRequiredFactIds: ['rf-1'],
+        includedOptionalFactIds: ['of-1'], restrictedTermDecisionIds: [] },
+      { level: 'SAFE_FALLBACK', title: '2014 Buick Lacrosse Driver Left Window Switch 12345', characterCount: 53,
+        selectedApplicationId: 'identity-1', includedRequiredFactIds: ['rf-1'],
+        includedOptionalFactIds: [], restrictedTermDecisionIds: [] }
+    ],
+    ...overrides
+  };
+}
+
+test('version 2 selects BEST when both finished titles pass objective checks', () => {
+  const result = selectTitleCandidate(inputV2(), {}, source, prompt);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedLevel, 'BEST');
+});
+
+test('version 2 does not replace valid BEST merely because fallback is shorter', () => {
+  const aiResult = inputV2();
+  aiResult.titleCandidates[0].includedOptionalFactIds = [];
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.selectedLevel, 'BEST');
+});
+
+test('version 2 selection ignores contradictory optional ranking metadata', () => {
+  const aiResult = inputV2();
+  aiResult.titleCandidates[0].includedOptionalFactIds = [];
+  aiResult.titleCandidates[1].includedOptionalFactIds = ['of-1'];
+
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+
+  assert.equal(result.selectedLevel, 'BEST');
+});
+
+test('version 2 falls back when BEST exceeds 80 characters', () => {
+  const aiResult = inputV2();
+  aiResult.titleCandidates[0].title = `${'X'.repeat(75)} 12345`;
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedLevel, 'SAFE_FALLBACK');
+});
+
+test('version 2 rejects a title that omits an AI-declared required fact', () => {
+  const aiResult = inputV2();
+  aiResult.titleCandidates[0].title = '2014 Buick Lacrosse Window Switch MPN 9060216 12345';
+
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+
+  assert.equal(result.selectedLevel, 'SAFE_FALLBACK');
+  assert.equal(result.candidateEvaluations[0].failedChecks.some(check =>
+    check.checkId === 'required-fact-representation'), true);
+});
+
+test('version 2 rejects vague required-fact wording that loses material identifiers', () => {
+  const aiResult = inputV2();
+  aiResult.requiredFacts = [{ id: 'rf-vin',
+    detail: '2010 V70 thru VIN 118028', titleText: 'VIN Limits',
+    protectedTokens: ['V70', '118028'], evidenceIds: ['evidence-1'] }];
+
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.candidateEvaluations.every(item => item.failedChecks.some(check =>
+    check.checkId === 'required-fact-protected-token')), true);
+});
+
+test('version 2 binds selected year coverage to the cited application rows', () => {
+  const aiResult = inputV2();
+  aiResult.selectedApplication = { id: 'app-lexus', yearRange: '2004-2013',
+    make: 'Lexus', model: 'RX330', productIdentity: 'Rear Differential', evidenceIds: ['app-lexus'] };
+  aiResult.titleCandidates.forEach(candidate => { candidate.selectedApplicationId = 'app-lexus'; });
+  const atomicPrompt = { userPayload: {
+    resolvedListing: { categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'Driver Left' }] },
+    canonicalListingContext: { vehicle: { preferredYearScope: null, advertisedYearScopes: [],
+      eligibleApplications: [{ id: 'app-lexus', startYear: 2004, endYear: 2006,
+        evidence: '2004-2006 Lexus RX330 Rear carrier' }] } }
+  } };
+
+  const result = selectTitleCandidate(aiResult, {}, source, atomicPrompt);
+
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.candidateEvaluations.every(item => item.failedChecks.some(check =>
+    check.checkId === 'selected-application-year-coverage')), true);
+});
+
+test('version 2 does not create review from omitted duplicate required-fact audit IDs', () => {
+  const aiResult = inputV2();
+  aiResult.titleCandidates.forEach(candidate => { candidate.includedRequiredFactIds = []; });
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedLevel, 'BEST');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'required-fact-coverage'), false);
+});
+
+test('version 2 preserves genuine AI blockers even when a title is mechanically valid', () => {
+  const aiResult = inputV2({ finalDisposition: 'NEEDS_REVIEW', blockingIssues: [
+    { code: 'SOURCE_CONFLICT', detail: 'Opposite sides conflict.', evidenceIds: ['evidence-1'] }
+  ] });
+  const result = selectTitleCandidate(aiResult, {}, source, prompt);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.selectedLevel, 'BEST');
+});
+
+test('version 2 rejects silent narrowing of disconnected advertised year scopes', () => {
+  const aiResult = inputV2();
+  aiResult.selectedApplication.yearRange = '2005';
+  const disconnectedPrompt = { userPayload: {
+    resolvedListing: { categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'supported' }] },
+    canonicalListingContext: { vehicle: {
+      advertisedYearScopes: ['2003', '2005-2006'], requiresApplicationResolution: true,
+      allowedYearScopes: ['2003', '2005-2006'], preferredYearScope: null
+    } }
+  } };
+
+  const result = selectTitleCandidate(aiResult, {}, source, disconnectedPrompt);
+
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'advertised-year-scopes'), true);
+});
+
+test('version 2 accepts an exact combined representation of disconnected advertised scopes', () => {
+  const aiResult = inputV2();
+  aiResult.selectedApplication.yearRange = '2003, 2005-2006';
+  const disconnectedPrompt = { userPayload: {
+    resolvedListing: { categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'supported' }] },
+    canonicalListingContext: { vehicle: {
+      advertisedYearScopes: ['2003', '2005-2006'], requiresApplicationResolution: true,
+      allowedYearScopes: ['2003', '2005-2006'], preferredYearScope: null
+    } }
+  } };
+
+  const result = selectTitleCandidate(aiResult, {}, source, disconnectedPrompt);
+
+  assert.equal(result.status, 'selected');
+});
+
+function inputV3(overrides = {}) {
+  return {
+    titleCandidateContractVersion: 3,
+    titleAction: 'REWRITE',
+    selectedApplicationScope: { applicationIds: ['app-2009', 'app-2010'], yearRange: '2009-2010',
+      make: 'Volvo', model: '70 Series', productIdentity: 'Engine Bay Fuse Box',
+      titleText: '2009-2010 Volvo 70 Series Engine Bay Fuse Box', evidenceIds: ['evidence-1'] },
+    requiredFacts: [{ id: 'rf-vin', fact: 'VIN-bounded application',
+      titleText: 'Thru VIN 118028', evidenceIds: ['evidence-1'] }],
+    optionalFacts: [], restrictedTermDecisions: [],
+    finalTitle: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Thru VIN 118028 12345',
+    characterCount: 68, finalDisposition: 'COMPLETED', blockingIssues: [],
+    ...overrides
+  };
+}
+
+const promptV3 = { userPayload: {
+  resolvedListing: { categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'supported' }] },
+  canonicalListingContext: { vehicle: { preferredYearScope: '2009-2010', eligibleApplications: [
+    { id: 'app-2009', startYear: 2009, endYear: 2009, evidence: '2009 Volvo 70 Series fuse box' },
+    { id: 'app-2010', startYear: 2010, endYear: 2010, evidence: '2010 Volvo 70 Series fuse box' }
+  ] } }
+} };
+
+test('version 3 accepts one title backed by a multi-row advertised application scope', () => {
+  const result = selectTitleCandidate(inputV3(), {}, source, promptV3);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedLevel, 'FINAL');
+  assert.equal(result.selectedTitle, inputV3().finalTitle);
+});
+
+test('version 3 does not reinterpret AI fitment semantics after supplied references are valid', () => {
+  const aiResult = inputV3({ selectedApplicationScope: { ...inputV3().selectedApplicationScope,
+    yearRange: '2009-2010', applicationIds: ['app-2010'] } });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.failedChecks.length, 0);
+});
+
+test('version 3 rejects only objective title mechanics and invented references', () => {
+  const overLimit = inputV3({ finalTitle: `${'X'.repeat(81)} 12345` });
+  const badEvidence = inputV3({ requiredFacts: [
+    { id: 'rf-vin', fact: 'VIN-bounded application',
+      titleText: 'Thru VIN 118028', evidenceIds: ['invented-evidence'] }
+  ] });
+  assert.equal(selectTitleCandidate(overLimit, {}, source, promptV3).status, 'needs-review');
+  const evidenceResult = selectTitleCandidate(badEvidence, {}, source, promptV3);
+  assert.equal(evidenceResult.status, 'needs-review');
+  assert.equal(evidenceResult.failedChecks.some(check => check.checkId === 'required-fact-evidence'), true);
+});
+
+test('version 3 preserves genuine AI blocking decisions', () => {
+  const aiResult = inputV3({ finalDisposition: 'NEEDS_REVIEW', blockingIssues: [
+    { code: 'UNRESOLVED_SIDE', detail: 'Trusted evidence conflicts on side.', evidenceIds: ['evidence-1'] }
+  ] });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.selectedTitle, aiResult.finalTitle);
+  assert.equal(result.genuineBlockingIssues.length, 1);
+});
+
+test('version 3 rejects finalTitle when an AI-declared required titleText is absent', () => {
+  const aiResult = inputV3({ finalTitle: '2009-2010 Volvo 70 Series Engine Bay Fuse Box 12345' });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'required-fact-representation'), true);
+  assert.match(result.failedChecks.find(check => check.checkId === 'required-fact-representation').message,
+    /VIN-bounded application.*Thru VIN 118028/i);
+});
+
+test('version 3 treats fact as semantic context and validates only exact titleText', () => {
+  const aiResult = inputV3({ requiredFacts: [{ id: 'rf-ac', fact: 'air-conditioning compressor',
+    titleText: 'AC Compressor', evidenceIds: ['evidence-1'] }],
+  selectedApplicationScope: { ...inputV3().selectedApplicationScope,
+    productIdentity: 'AC Compressor', titleText: '2009-2010 Volvo 70 Series AC Compressor' },
+  finalTitle: '2009-2010 Volvo 70 Series AC Compressor 12345' });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.failedChecks.length, 0);
+});
+
+test('version 3 application IDs must identify supplied eligible applications', () => {
+  const unrelatedEvidence = inputV3({ selectedApplicationScope: { ...inputV3().selectedApplicationScope,
+    applicationIds: ['evidence-1'] } });
+  const emptyScope = inputV3({ selectedApplicationScope: { ...inputV3().selectedApplicationScope,
+    applicationIds: [], evidenceIds: [] } });
+  assert.equal(selectTitleCandidate(unrelatedEvidence, {}, source, promptV3).failedChecks.some(check =>
+    check.checkId === 'selected-scope-application'), true);
+  assert.equal(selectTitleCandidate(emptyScope, {}, source, promptV3).failedChecks.some(check =>
+    check.checkId === 'selected-scope-evidence'), true);
+});
+
+test('version 3 rejects a final title that omits the selected application identity', () => {
+  const aiResult = inputV3({ requiredFacts: [], finalTitle: 'Fuse Box 12345' });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'selected-scope-representation'), true);
+});
+
+test('version 3 validates every restricted-term decision evidence reference', () => {
+  const aiResult = inputV3({ restrictedTermDecisions: [{ id: 'rt-unused', term: 'Tested', used: false,
+    evidenceVerified: false, evidenceIds: ['invented-evidence'] }] });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'restricted-decision-evidence'), true);
+});
+
+test('version 3 RETAIN_EXISTING requires byte-for-byte title equality', () => {
+  const existingSource = { resolved: { fields: { sku: { resolvedValue: '12345' },
+    title: { resolvedValue: '2009 Volvo  70 Series Fuse Box 12345' } } } };
+  const aiResult = inputV3({ titleAction: 'RETAIN_EXISTING',
+    finalTitle: '2009 Volvo 70 Series Fuse Box 12345', requiredFacts: [] });
+  const result = selectTitleCandidate(aiResult, {}, existingSource, promptV3);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'retain-existing-mismatch'), true);
+});

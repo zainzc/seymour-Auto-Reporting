@@ -15,7 +15,7 @@ function validateMechanicalTitle({ sourceResolution = {}, ruleResolution = {}, p
   const violations = [];
   let title = text(candidateTitle);
   const vehicleVerification = vehicleDecision
-    ? resolveVehicleDecision(vehicleDecision, promptArtifact, title)
+    ? resolveVehicleDecision(vehicleDecision, promptArtifact, title, ruleResolution)
     : null;
   const sku = text(sourceResolution?.resolved?.fields?.sku?.resolvedValue ||
     sourceResolution?.normalized?.fields?.sku?.value || ruleResolution?.listingContext?.sku);
@@ -61,7 +61,11 @@ function decideAiTitle({ validationResult = {}, aiResult = {}, promptArtifact = 
   }));
   const aiCompleted = completedDisposition(aiResult);
   const accepted = aiCompleted && failures.length === 0 && text(validationResult.validatedTitle);
-  const aiNotes = text(aiResult.titleReviewNotes || aiResult.titleReviewReason);
+  const blocker = !aiCompleted && (aiResult.blockingIssues || []).find(item => text(item.detail));
+  const aiNotes = text(blocker?.detail || aiResult.titleReviewNotes || aiResult.titleReviewReason);
+  const aiSpecificReviewReason = !aiCompleted ?
+    (blocker && /^(?:UPGRADE|REWRITE|COMPLETED|RETAIN)/i.test(text(aiResult.titleReviewReason))
+      ? 'Unresolved listing detail' : text(aiResult.titleReviewReason)) : '';
   const mechanicalFailure = failures.some(item => ['phase-e:blank-title', 'phase-e:sku-missing-source'].includes(item.checkId));
   const structureAssemblyFailure = failures.some(item => item.checkId === 'phase-e:title-structure-assembly');
   return {
@@ -72,8 +76,9 @@ function decideAiTitle({ validationResult = {}, aiResult = {}, promptArtifact = 
     reviewReason: accepted ? 'completed' : failures.some(item => item.checkId === 'phase-e:length-80')
       ? 'Cannot preserve essential fitment within 80 characters'
       : structureAssemblyFailure ? 'Title structure could not be assembled safely'
-        : failures.length ? mechanicalFailure ? 'Title mechanical validation failed' : 'Title rule validation failed'
-        : text(aiResult.titleReviewReason) || 'manual_review_required',
+        : failures.length ? mechanicalFailure ? 'Title mechanical validation failed'
+          : aiSpecificReviewReason || 'Title rule validation failed'
+        : aiSpecificReviewReason || 'manual_review_required',
     reviewNotes: [aiNotes, ...failures.map(item => item.message)].filter(Boolean).join(' '),
     degradationChecks: failures
   };

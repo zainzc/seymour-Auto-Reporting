@@ -1,0 +1,17 @@
+[
+  { "name": "Required negative condition survives unsafe shorter proposal", "aiResult": { "titleSegments": [
+    { "key": "part", "value": "Automatic Transmission" },
+    { "key": "detail", "contentUnits": [{ "text": "Without Turbo", "shortText": "Turbo", "required": true }] }
+  ] }, "expected": { "includes": ["Without Turbo"], "lengthReview": false } },
+  { "name": "Plain and negative assertions are not silently merged", "aiResult": { "titleSegments": [
+    { "key": "part", "value": "Roof Console" },
+    { "key": "detail", "contentUnits": [{ "text": "Without Sunroof", "required": true }, { "text": "Sunroof", "required": true }] }
+  ] }, "expected": { "title": "Roof Console Without Sunroof Sunroof 123", "lengthReview": false } },
+  { "name": "Optional facts are removed individually", "aiResult": { "titleSegments": [
+    { "key": "part", "value": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+    { "key": "detail", "selection": "OPTIONAL_SELECTED", "contentUnits": [
+      { "text": "Mandatory Detail", "required": true },
+      { "text": "Optional One", "required": false, "retentionPriority": 10 },
+      { "text": "Optional Two", "required": false, "retentionPriority": 20 } ] }
+  ] }, "expected": { "includes": ["Mandatory Detail", "Optional Two"], "excludes": ["Optional One"], "lengthReview": false } }
+]

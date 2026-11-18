@@ -113,11 +113,30 @@ function advertisedApplicationContext(hint) {
 }
 
 function advertisedYearScope(existingTitle, advertisedHint) {
+  const leading = text(existingTitle).match(/^((?:(?:19|20)\d{2}(?:\s*-\s*(?:19|20)\d{2})?(?:\s*[,;]\s*|\s+))+)/)?.[1];
+  const ranges = [...(leading || '').matchAll(/((?:19|20)\d{2})(?:\s*-\s*((?:19|20)\d{2}))?/g)]
+    .map(match => ({ start: Number(match[1]), end: Number(match[2] || match[1]) }))
+    .sort((a, b) => a.start - b.start);
+  const groups = [];
+  for (const range of ranges) {
+    const last = groups[groups.length - 1];
+    if (!last || range.start > last.end + 1) groups.push({ ...range });
+    else last.end = Math.max(last.end, range.end);
+  }
+  if (groups.length > 1) return { yearRange: null,
+    ranges: groups.map(group => group.start === group.end ? String(group.start) : `${group.start}-${group.end}`),
+    requiresApplicationResolution: true, source: 'existingTitle', role: 'advertised-title-scope' };
   if (advertisedHint?.yearRange) return {
     yearRange: advertisedHint.yearRange,
     source: 'existingTitle Fits application',
     role: 'advertised-title-scope'
   };
+  const shortRange = text(existingTitle).match(/^(\d{2})\s*-\s*(\d{2})\s+[A-Za-z]/);
+  if (shortRange) {
+    const start = expandTitleYear(shortRange[1]);
+    const end = expandTitleYear(shortRange[2]);
+    if (start <= end) return { yearRange: `${start}-${end}`, source: 'existingTitle', role: 'advertised-title-scope' };
+  }
   const match = text(existingTitle).match(/(?<!\d)\b((?:19|20)\d{2})(?:\s*-\s*((?:19|20)\d{2}))?\b(?!\d)/);
   if (!match) return null;
   return {

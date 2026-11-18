@@ -3,8 +3,21 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createPhase74AiRequestLog } = require('../src/services/phase74AiRequestLog');
+const { createPhase74AiRequestLog, recordPersistence } = require('../src/services/phase74AiRequestLog');
 const Phase4AiEvaluatorService = require('../src/services/phase4AiEvaluatorService');
+
+test('persistence success and failure are recorded separately from generation', () => {
+  const events = [];
+  const log = { append: entry => events.push(entry) };
+  const records = [{ id: 'record-1', fields: { 'Item Title': 'Title' } }];
+  recordPersistence(log, records, 'SUCCEEDED');
+  recordPersistence(log, records, 'FAILED', new Error('write rejected'));
+  assert.equal(events[0].event, 'persistence');
+  assert.equal(events[0].listing.recordId, 'record-1');
+  assert.equal(events[0].persistence.state, 'SUCCEEDED');
+  assert.equal(events[1].persistence.error, 'write rejected');
+  assert.deepEqual(events[0].persistence.fields, ['Item Title']);
+});
 
 test('Phase 7.4 writes exact AI request bodies with listing identity to a per-run JSONL file', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'phase74-ai-log-'));
@@ -24,6 +37,8 @@ test('Phase 7.4 writes exact AI request bodies with listing identity to a per-ru
     assert.equal(rows[0].ipn, '641-50611L');
     assert.equal(rows[0].recordId, 'rec123');
     assert.deepEqual(rows[0].requestBody, requestBody);
+    assert.equal(rows[0].buildIdentity.contractVersion, 4);
+    assert.match(rows[0].buildIdentity.rendererDigest, /^[a-f0-9]{64}$/);
     assert.equal(rows[1].attemptId, rows[0].attemptId);
     assert.equal(rows[1].responseBody.choices[0].message.content, '{"generatedTitle":"Switch"}');
     assert.deepEqual(rows[2].error, { message: 'timeout', status: null });

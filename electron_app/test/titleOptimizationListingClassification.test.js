@@ -36,3 +36,16 @@ test('prefix 300 remains the authoritative engine classifier', () => {
   assert.equal(result.family, 'engine');
   assert.equal(result.reason, 'canonical-ipn-prefix');
 });
+
+test('exact prefix 400 selects a complete transmission but adjacent transmission-part prefixes do not', () => {
+  const complete = classifyTitleOptimizationListing({ context: { ipnPrefix: '400' } });
+  assert.equal(complete.family, 'transmission');
+  assert.equal(complete.reason, 'canonical-ipn-prefix');
+
+  for (const prefix of ['408', '419', '4000']) {
+    const component = classifyTitleOptimizationListing({
+      context: { ipnPrefix: prefix, categoryPart: 'Transmission Parts' }
+    });
+    assert.equal(component.family, 'general', prefix);
+  }
+});

@@ -33,8 +33,12 @@ function resolvedField(listingResolution, key, conflicts) {
   const field = listingResolution?.resolved?.fields?.[key] || {};
   const value = text(field.resolvedValue);
   const conflict = conflicts.find(item => text(item?.field) === key);
+  const winner = (field.candidates || []).find(item => item.source === field.resolvedSource && text(item.value).toLowerCase() === value.toLowerCase());
+  const resolvedAlternatives = conflict && Number.isFinite(winner?.priority) &&
+    (conflict.conflicts || []).length > 0 && (conflict.conflicts || []).every(item =>
+      Number.isFinite(item.priority) && item.priority > winner.priority);
   return {
-    state: conflict ? 'CONFLICTING' : value ? 'VERIFIED' : 'UNAVAILABLE',
+    state: conflict ? resolvedAlternatives ? 'RESOLVED_WITH_ALTERNATIVES' : 'CONFLICTING' : value ? 'VERIFIED' : 'UNAVAILABLE',
     value: value || null,
     source: text(field.resolvedSource) || null,
     conflict: conflict || null
@@ -48,14 +52,16 @@ function buildCanonicalListingContext({ listingResolution = {}, ruleResolution =
   const fieldKeys = ['year', 'brandMake', 'model', 'part', 'side', 'manufacturerPartNumber', 'sku'];
   const fields = Object.fromEntries(fieldKeys.map(key => [key, resolvedField(listingResolution, key, conflicts)]));
   const advertisedYear = text(titleFitmentCandidates?.advertisedYearScope?.yearRange);
+  const advertisedScopes = titleFitmentCandidates?.advertisedYearScope?.ranges || [];
   const advertisedModel = text(titleFitmentCandidates?.advertisedApplicationHint?.modelText);
   const eligible = titleFitmentCandidates?.eligibleCandidates || [];
-  const yearRange = advertisedYear || fields.year.value;
+  const yearRange = advertisedYear || (advertisedScopes.length ? null : fields.year.value);
   const candidateYearScopes = eligible.map(item => yearScope(item?.startYear, item?.endYear)).filter(Boolean);
   const advertisedScopeSupported = Boolean(advertisedYear && scopeCovered(advertisedYear, eligible));
   const fallbackYearScope = eligible.length === 0 && /^((?:19|20)\d{2})(?:-((?:19|20)\d{2}))?$/.test(text(yearRange))
     ? text(yearRange) : '';
   const allowedYearScopes = [...new Set([
+    ...advertisedScopes,
     ...(advertisedScopeSupported ? [advertisedYear] : []),
     ...candidateYearScopes,
     ...(fallbackYearScope ? [fallbackYearScope] : [])
@@ -71,9 +77,12 @@ function buildCanonicalListingContext({ listingResolution = {}, ruleResolution =
     existingTitle: text(listingResolution?.normalized?.fields?.existingTitle?.value ||
       listingResolution?.resolved?.fields?.title?.resolvedValue) || null,
     vehicle: {
+      advertisedYearScopes: advertisedScopes,
+      requiresApplicationResolution: titleFitmentCandidates?.advertisedYearScope?.requiresApplicationResolution === true,
       advertisedYearScope: {
-        state: advertisedYear ? 'VERIFIED' : 'UNAVAILABLE',
+        state: advertisedScopes.length > 1 ? 'AMBIGUOUS' : advertisedScopeSupported ? 'VERIFIED' : advertisedYear ? eligible.length ? 'UNSUPPORTED' : 'ADVERTISED' : 'UNAVAILABLE',
         value: advertisedYear || null,
+        supportingApplicationIds: advertisedScopeSupported ? eligible.map(item => text(item.id)).filter(Boolean) : [],
         source: text(titleFitmentCandidates?.advertisedYearScope?.source) || null
       },
       advertisedModelHint: advertisedModel || null,

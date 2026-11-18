@@ -111,11 +111,30 @@ test('runtime snapshot aggregates sections in deterministic order with runtime-r
   assert.equal(snapshot.runtimeReady, true);
   assert.equal(snapshot.metadata.loadedAt, '2026-09-23T00:00:00.000Z');
   assert.equal(snapshot.metadata.configurationVersion, 'v5');
+  assert.match(snapshot.metadata.configurationDigest, /^[a-f0-9]{64}$/);
   assert.equal(snapshot.metadata.lastUpdated, at(9));
   assert.deepEqual(snapshot.sections.terminologyRules.items.map(rule => rule.sourceTerm), ['Tail Lamp', 'Headlamp']);
   assert.deepEqual(snapshot.sections.synonyms.items.map(rule => rule.primaryTerm), ['Headlight', 'Tail Light']);
   assert.deepEqual(snapshot.sections.prefixRules.items.map(rule => rule.prefix), ['234', '257']);
   assert.deepEqual(snapshot.sections.systemRules.items.map(rule => rule.id), ['SR-01', 'SR-07']);
+});
+
+test('configuration digest is stable across load times and changes when an active rule changes', async () => {
+  const first = await createTitleOptimizationRuntimeConfigService(healthyLoaders(), {
+    now: () => '2026-09-23T00:00:00.000Z'
+  }).loadSnapshot();
+  const second = await createTitleOptimizationRuntimeConfigService(healthyLoaders(), {
+    now: () => '2026-09-24T00:00:00.000Z'
+  }).loadSnapshot();
+  const changed = await createTitleOptimizationRuntimeConfigService(healthyLoaders({
+    systemRules: async () => ([
+      { id: 'SR-01', title: 'Never Invent Facts', order: 1, version: 'v5', source: 'client-v5', locked: true },
+      { id: 'SR-07', title: '80 Character Maximum', order: 7, version: 'v5', source: 'client-v5', locked: true }
+    ])
+  })).loadSnapshot();
+
+  assert.equal(first.metadata.configurationDigest, second.metadata.configurationDigest);
+  assert.notEqual(first.metadata.configurationDigest, changed.metadata.configurationDigest);
 });
 
 test('runtime snapshot preserves warnings by section and remains ready for restricted locked-term warnings', async () => {

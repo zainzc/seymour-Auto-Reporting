@@ -89,7 +89,8 @@ function contextText(context = {}) {
     context.conditionsOptions,
     context.itemSpecificPart,
     context.series,
-    context.make
+    context.make,
+    context.evidenceText
   ].map(normalizeText).filter(Boolean).join(' ');
 }
 
@@ -126,17 +127,32 @@ function includesWord(text, word) {
   return Boolean(source && target && source.includes(target));
 }
 
+function containsPhrase(value, phrase) {
+  const source = normalizeKey(value).replace(/[^a-z0-9]+/g, ' ').trim();
+  const target = normalizeKey(phrase).replace(/[^a-z0-9]+/g, ' ').trim();
+  return Boolean(source && target && ` ${source} `.includes(` ${target} `));
+}
+
 function isEngineContext(context, classification) {
   return classification?.family === 'engine';
 }
 
 function isTransmissionContext(context, classification) {
-  return classification?.family === 'transmission' || /\btransmission|transmissions\b/i.test(partIdentityText(context));
+  return classification?.family === 'transmission';
 }
 
 function buildListingContext(listingResolution = {}) {
   const normalized = listingResolution.normalized || {};
   const categoryPart = resolvedField(listingResolution, 'part') || normalizedField(listingResolution, 'categoryPart');
+  const structured = normalized?.structured?.itemSpecifics?.value || {};
+  const evidenceText = [
+    normalizedField(listingResolution, 'existingTitle'),
+    normalizedField(listingResolution, 'legacyTitle'),
+    resolvedField(listingResolution, 'title'),
+    normalized?.titleAuthority?.partFitment?.value,
+    normalizedField(listingResolution, 'conditionsOptions'),
+    Object.entries(structured).flatMap(([key, value]) => [key, value]).join(' ')
+  ].map(normalizeText).filter(Boolean).join(' ');
   return {
     recordId: normalized.recordId || null,
     ipn: normalizedField(listingResolution, 'ipn'),
@@ -147,15 +163,17 @@ function buildListingContext(listingResolution = {}) {
     part: categoryPart,
     itemSpecificPart: structuredValue(listingResolution, 'C:Part') || structuredValue(listingResolution, 'Part'),
     series: structuredValue(listingResolution, 'Series'),
-    conditionsOptions: normalizedField(listingResolution, 'conditionsOptions')
+    conditionsOptions: normalizedField(listingResolution, 'conditionsOptions'),
+    evidenceText
   };
 }
 
 function terminologyApplies(rule, context, classification) {
   if (!rule) return false;
   if (rule.appliesTo === 'transmission' || rule.condition === 'transmission-context') return isTransmissionContext(context, classification);
-  if (rule.condition === 'context-verified') return includesWord(contextText(context), rule.sourceTerm);
-  return true;
+  if (rule.condition === 'context-verified') return containsPhrase(contextText(context), rule.sourceTerm);
+  const evidence = contextText(context);
+  return containsPhrase(evidence, rule.sourceTerm) || containsPhrase(evidence, rule.replacementTerm);
 }
 
 function selectTerminologyRules(snapshot, context, classification) {
@@ -166,8 +184,10 @@ function selectSynonyms(snapshot, context) {
   const state = section(snapshot, 'synonyms');
   if (!state || state.available === false || state.enabled === false) return [];
   return optionalEnabledItems(snapshot, 'synonyms').filter(rule => {
-    if (rule.appliesTo === 'all' || !rule.appliesTo) return true;
-    return includesWord(contextText(context), rule.appliesTo);
+    const evidence = contextText(context);
+    const scopeApplies = rule.appliesTo === 'all' || !rule.appliesTo || containsPhrase(evidence, rule.appliesTo);
+    if (!scopeApplies) return false;
+    return [rule.primaryTerm, ...(rule.synonyms || [])].some(term => containsPhrase(evidence, term));
   });
 }
 
@@ -195,6 +215,8 @@ function selectRestrictedTerms(snapshot, context, classification) {
   const groups = {};
   for (const rule of enabledItems(snapshot, 'restrictedTerms')) {
     if (!restrictedScopeApplies(rule, context, classification)) continue;
+    if (rule.ruleType !== 'never-introduce' && !containsPhrase(contextText(context), rule.term)) continue;
+    if (rule.ruleType !== 'never-introduce' && !includesWord(contextText(context), rule.term)) continue;
     const key = rule.ruleType || 'other';
     if (!groups[key]) groups[key] = [];
     groups[key].push(rule);

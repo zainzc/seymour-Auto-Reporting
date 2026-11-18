@@ -25,6 +25,17 @@ function containsModel(value, model) {
   return Boolean(needle && haystack.includes(` ${needle} `));
 }
 
+function titleContainsYearRange(value, yearRange) {
+  const years = text(yearRange).match(/^((?:19|20)\d{2})(?:-((?:19|20)\d{2}))?$/);
+  if (!years) return contains(value, yearRange);
+  const start = years[1];
+  const end = years[2] || start;
+  if (contains(value, start === end ? start : `${start}-${end}`)) return true;
+  const shortStart = start.slice(-2);
+  const shortEnd = end.slice(-2);
+  return contains(value, start === end ? shortStart : `${shortStart}-${shortEnd}`);
+}
+
 function parseApplicationRanges(value) {
   return citationText(value).split(/;|\n/).map(clause => {
     const evidence = text(clause).replace(/^Fits\s+/i, '');
@@ -38,9 +49,21 @@ function parseApplicationRanges(value) {
   }).filter(Boolean);
 }
 
-function applicationsCoverRange(citation, make, model, start, end) {
+function identityAliases(value, terminologyRules = []) {
+  const result = new Set([text(value)]);
+  for (const entry of terminologyRules) {
+    const rule = entry.rule || entry;
+    if (rule.action !== 'replace' || rule.condition === 'context-verified') continue;
+    const pair = [text(rule.sourceTerm), text(rule.replacementTerm)].filter(Boolean);
+    if (pair.some(item => item.toLowerCase() === text(value).toLowerCase())) pair.forEach(item => result.add(item));
+  }
+  return [...result];
+}
+
+function applicationsCoverRange(citation, make, model, start, end, terminologyRules = []) {
   const matches = parseApplicationRanges(citation)
-    .filter(item => contains(item.evidence, make) && containsModel(item.evidence, model))
+    .filter(item => identityAliases(make, terminologyRules).some(alias => contains(item.evidence, alias)) &&
+      identityAliases(model, terminologyRules).some(alias => containsModel(item.evidence, alias)))
     .sort((a, b) => a.start - b.start || a.end - b.end);
   let coveredThrough = null;
   for (const application of matches) {
@@ -56,9 +79,10 @@ function applicationsCoverRange(citation, make, model, start, end) {
   return false;
 }
 
-function completeApplicationRange(citation, make, model, selectedStart, selectedEnd) {
+function completeApplicationRange(citation, make, model, selectedStart, selectedEnd, terminologyRules = []) {
   const matches = parseApplicationRanges(citation)
-    .filter(item => contains(item.evidence, make) && containsModel(item.evidence, model))
+    .filter(item => identityAliases(make, terminologyRules).some(alias => contains(item.evidence, alias)) &&
+      identityAliases(model, terminologyRules).some(alias => containsModel(item.evidence, alias)))
     .sort((a, b) => a.start - b.start || a.end - b.end);
   const groups = [];
   for (const application of matches) {
@@ -113,7 +137,7 @@ function sourceReferences(value) {
   return citationText(value).split(/\s*(?:;|\s+\+\s+)\s*/).map(text).filter(Boolean);
 }
 
-function resolveVehicleDecision(decision, promptArtifact, title) {
+function resolveVehicleDecision(decision, promptArtifact, title, ruleResolution = {}) {
   const reject = (failureCode, failureMessage) => ({ verified: false, decision: decision || null,
     failureCode, failureMessage });
   if (decision?.resolved !== true) return reject('UNRESOLVED_DECISION', 'AI did not resolve a supported vehicle application.');
@@ -124,9 +148,10 @@ function resolveVehicleDecision(decision, promptArtifact, title) {
     ? fitmentSelection.eligibleCandidates
     : fitmentSelection?.candidates || [];
   const hasParsedFitmentCandidates = Array.isArray(fitmentSelection?.candidates) && fitmentSelection.candidates.length > 0;
-  if (![make, model, yearRange, source, decision.reason].every(value => text(value)) ||
+  if (![make, model, yearRange].every(value => text(value)) ||
+      (!text(source) && !decision.evidenceIds?.length) ||
       (!hasParsedFitmentCandidates && !text(evidence))) {
-    return reject('INCOMPLETE_DECISION', 'Vehicle decision is missing make, model, years, source, or reason.');
+    return reject('INCOMPLETE_DECISION', 'Vehicle decision is missing make, model, years, or source evidence.');
   }
   const candidateApplications = titleCandidates.map(item => ({ id: item.id,
     source: 'Title Fitment Candidate', evidence: item.evidence }));
@@ -164,23 +189,46 @@ function resolveVehicleDecision(decision, promptArtifact, title) {
     cited.some(item => sourceContainsCitation(item.evidence, segment)));
   const selectedStart = Number(years[1]);
   const selectedEnd = Number(years[2] || years[1]);
-  const complete = completeApplicationRange(citation, make, model, selectedStart, selectedEnd);
+  const terminologyRules = ruleResolution.terminologyRules || promptArtifact?.userPayload?.titlePolicy?.terminologyRules || [];
+  const complete = completeApplicationRange(citation, make, model, selectedStart, selectedEnd, terminologyRules);
   const advertisedScope = text(fitmentSelection?.advertisedYearScope?.yearRange);
   const advertisedYears = advertisedScope.match(/^((?:19|20)\d{2})(?:-((?:19|20)\d{2}))?$/);
   const citedEvidence = cited.map(item => text(item?.evidence)).filter(Boolean).join('; ');
   const canonicalAllowedScopes = promptArtifact?.userPayload?.canonicalListingContext?.vehicle?.allowedYearScopes || [];
-  const trustedFallbackTuple = !hasParsedFitmentCandidates && canonicalAllowedScopes.includes(text(yearRange)) &&
-    contains(citedEvidence, make) && containsModel(citedEvidence, model) && contains(citedEvidence, yearRange);
+  const canonicalSourceFields = promptArtifact?.userPayload?.canonicalListingContext?.vehicle?.sourceFields || {};
+  const advertisedScopes = fitmentSelection?.advertisedYearScope?.ranges ||
+    promptArtifact?.userPayload?.canonicalListingContext?.vehicle?.advertisedYearScopes || [];
+  if (advertisedScopes.length > 1) return reject('MULTIPLE_ADVERTISED_YEAR_SCOPES',
+    'Multiple separate advertised year ranges require review; selecting one would lose advertised coverage.');
+  const existingTitle = text(promptArtifact?.userPayload?.existingTitle?.currentTitle);
+  const advertisedModelSupported = !existingTitle || identityAliases(model, terminologyRules).some(alias => containsModel(existingTitle, alias));
+  const currentTitleFallback = promptArtifact?.userPayload?.resolvedListing?.titleEvidence?.currentTitleYearFallback;
+  const fitmentUnavailable = !hasParsedFitmentCandidates &&
+    ['UNAVAILABLE', ''].includes(text(fitmentSelection?.resolution).toUpperCase());
+  const canonicalMakeAgrees = contains(canonicalSourceFields.make, make) || contains(make, canonicalSourceFields.make);
+  const canonicalModelAgrees = containsModel(canonicalSourceFields.model, model) || containsModel(model, canonicalSourceFields.model);
+  const canonicalTitleFallback = fitmentUnavailable && currentTitleFallback?.useOnlyWhenPartFitmentUnavailable === true &&
+    text(currentTitleFallback.value) === text(yearRange) && canonicalAllowedScopes.includes(text(yearRange)) &&
+    canonicalMakeAgrees && canonicalModelAgrees && advertisedModelSupported && containsModel(citedEvidence, model);
+  const separatelyCitedFallback = !hasParsedFitmentCandidates && canonicalAllowedScopes.includes(text(yearRange)) &&
+    (cited.some(item => identityAliases(make, terminologyRules).some(alias => contains(item.evidence, alias)) &&
+      identityAliases(model, terminologyRules).some(alias => containsModel(item.evidence, alias)) &&
+      titleContainsYearRange(item.evidence, yearRange)) ||
+      (!existingTitle && contains(citedEvidence, make) && containsModel(citedEvidence, model) && titleContainsYearRange(citedEvidence, yearRange)));
+  const trustedFallbackTuple = canonicalTitleFallback || separatelyCitedFallback;
+  const structuredMakeSupport = text(canonicalSourceFields.make).toLowerCase() === text(make).toLowerCase() &&
+    supplied.some(item => text(item.evidence).toLowerCase() === text(make).toLowerCase());
   const parsedIdentitySupported = !hasParsedFitmentCandidates ||
-    ((contains(citedEvidence, make) || contains(citation, make)) && compositeModelSupported(citation, model));
+    ((identityAliases(make, terminologyRules).some(alias => contains(citedEvidence, alias) || contains(citation, alias)) || structuredMakeSupport) &&
+      identityAliases(model, terminologyRules).some(alias => compositeModelSupported(citation, alias)));
   const advertisedScopeSupported = Boolean(advertisedYears && (hasParsedFitmentCandidates
     ? rangesCoverRange(selectedCandidates, Number(advertisedYears[1]), Number(advertisedYears[2] || advertisedYears[1]))
     : applicationsCoverRange(citation, make, model,
-      Number(advertisedYears[1]), Number(advertisedYears[2] || advertisedYears[1]))));
+      Number(advertisedYears[1]), Number(advertisedYears[2] || advertisedYears[1]), terminologyRules)));
   if (!allCitationsExist) return reject('UNSUPPORTED_CITATION', 'Vehicle evidence must quote exact supported source text.');
   if (!parsedIdentitySupported || (!trustedFallbackTuple && (hasParsedFitmentCandidates
     ? !rangesCoverRange(selectedCandidates, selectedStart, selectedEnd)
-    : !applicationsCoverRange(citation, make, model, selectedStart, selectedEnd)))) {
+    : !applicationsCoverRange(citation, make, model, selectedStart, selectedEnd, terminologyRules)))) {
     return reject('UNSUPPORTED_YEAR_RANGE', 'Cited rows do not cover exactly the selected make, model, and continuous year range.');
   }
   if (advertisedScopeSupported && text(yearRange) !== advertisedScope) {
@@ -191,7 +239,7 @@ function resolveVehicleDecision(decision, promptArtifact, title) {
       (complete?.start !== selectedStart || complete?.end !== selectedEnd)) {
     return reject('UNSUPPORTED_YEAR_RANGE', 'Cited rows do not cover exactly the selected make, model, and continuous year range.');
   }
-  if (!contains(title, make) || !containsModel(title, model) || !contains(title, yearRange)) {
+  if (!contains(title, make) || !containsModel(title, model) || !titleContainsYearRange(title, yearRange)) {
     return reject('TITLE_IDENTITY_MISMATCH', 'Title must contain the selected year range, make, and model.');
   }
   return { verified: true, decision: { ...decision, make: text(make), model: text(model), yearRange: text(yearRange),

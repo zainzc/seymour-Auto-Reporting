@@ -112,9 +112,19 @@ function resolvedListing(snapshot, fields = {}) {
   });
 }
 
+test('transmission components use General even when category includes Automatic Transmission Parts', () => {
+  const snapshot = baseSnapshot();
+  const result = resolveApplicableTitleOptimizationRules({ runtimeSnapshot: snapshot,
+    listingResolution: resolvedListing(snapshot, { IPN: '408.TEST',
+      'Category Name': 'Automatic Transmission Parts', 'Item Title': '3.5L Bell Housing 123',
+      'Item Specifics': '{}', 'Conditions & Options': '' }) });
+  assert.equal(result.titleStructure.selected.id, 'structure-general');
+  assert.equal(result.terminologyRules.some(rule => rule.appliesTo === 'transmission'), false);
+});
+
 test('selects applicable terminology, synonyms, prefix, restricted terms, category rules, title structure, flags, and system rules', () => {
   const snapshot = baseSnapshot();
-  const listing = resolvedListing(snapshot);
+  const listing = resolvedListing(snapshot, { 'Item Title': '2011 Honda Accord ABS OEM Part Door Mirror 00123' });
   const result = resolveApplicableTitleOptimizationRules({ runtimeSnapshot: snapshot, listingResolution: listing });
 
   assert.equal(result.runtimeMode, 'authoritative');
@@ -136,6 +146,59 @@ test('selects applicable terminology, synonyms, prefix, restricted terms, catego
   assert.equal(result.titleStructure.reason, 'custom-applies-to');
   assert.deepEqual(result.flagReasons.map(entry => entry.id), ['flag-1', 'flag-2', 'flag-custom']);
   assert.deepEqual(result.systemRules.map(entry => entry.id), ['SR-01', 'SR-06', 'SR-15']);
+});
+
+test('omits global terminology synonyms and restricted terms unrelated to listing evidence', () => {
+  const snapshot = baseSnapshot();
+  const listing = resolvedListing(snapshot, {
+    'Item Title': '2011 Honda Accord Window Regulator 00123',
+    'Category Name': 'Window Regulator',
+    'Conditions & Options': '',
+    'Item Specifics': JSON.stringify({ 'C:Part': 'Window Regulator' })
+  });
+
+  const result = resolveApplicableTitleOptimizationRules({ runtimeSnapshot: snapshot, listingResolution: listing });
+
+  assert.deepEqual(result.terminologyRules, []);
+  assert.deepEqual(result.synonyms, []);
+  assert.deepEqual(result.restrictedTerms.rules, []);
+});
+
+test('does not activate a restricted acronym from a substring inside another word', () => {
+  const snapshot = baseSnapshot();
+  const listing = resolvedListing(snapshot, {
+    'Item Title': '2011 Honda Accord Window Regulator Crew Cabs 00123',
+    'Category Name': 'Window Regulator',
+    'Conditions & Options': 'Crew Cabs',
+    'Item Specifics': JSON.stringify({ 'C:Part': 'Window Regulator' })
+  });
+
+  const result = resolveApplicableTitleOptimizationRules({ runtimeSnapshot: snapshot, listingResolution: listing });
+
+  assert.equal(result.restrictedTerms.rules.some(rule => rule.term === 'ABS'), false);
+});
+
+test('keeps a scoped never-introduce rule even when its prohibited term is absent', () => {
+  const snapshot = baseSnapshot({
+    sections: {
+      ...baseSnapshot().sections,
+      prefixRules: section([
+        ...baseSnapshot().sections.prefixRules.items,
+        { id: 'prefix-300', prefix: '300', approvedPartTerms: ['Engine'], priority: 5, enabled: true }
+      ])
+    }
+  });
+  const listing = resolvedListing(snapshot, {
+    IPN: '300-12345',
+    'Item Title': '2014 Honda Accord Engine 2.4L 00123',
+    'Category Name': 'Engines',
+    'Conditions & Options': '',
+    'Item Specifics': JSON.stringify({ 'C:Part': 'Engines' })
+  });
+
+  const result = resolveApplicableTitleOptimizationRules({ runtimeSnapshot: snapshot, listingResolution: listing });
+
+  assert.deepEqual(result.restrictedTerms.rules.map(rule => rule.id), ['client-v5-long-block']);
 });
 
 test('global disabled synonyms, unknown prefix, and no category match remain non-blocking without hidden fallback', () => {
@@ -216,7 +279,7 @@ test('engine structure requires prefix 300 while transmission still uses part id
     listingResolution: resolvedListing(snapshot, { 'Category Name': 'Transmissions', 'Item Specifics': JSON.stringify({ 'C:Part': 'Transmissions' }) })
   });
   assert.equal(transmission.titleStructure.selected.id, 'structure-trans');
-  assert.deepEqual(transmission.terminologyRules.map(rule => rule.id), ['term-10', 'term-20']);
+  assert.deepEqual(transmission.terminologyRules.map(rule => rule.id), ['term-20']);
 
   const fitmentOnly = resolveApplicableTitleOptimizationRules({
     runtimeSnapshot: snapshot,

@@ -17,5 +17,6 @@ const definitions = [
 ];
 
 const canonicalRules = Object.freeze(definitions.map(([id,title,category,behavior], index) => Object.freeze({ id, title, category, behavior, order:index + 1, source:'client-v5', version:'v5', locked:true })));
-function getTitleOptimizationSystemRules() { return canonicalRules.map(rule => ({ ...rule })); }
+function getTitleOptimizationSystemRules() { return canonicalRules.map(rule => ({ ...rule,
+  ...(rule.id === 'SR-08' ? { removalOrder: ['synonym', 'duplicate', 'filler', 'mpn', 'descriptor'] } : {}) })); }
 module.exports = { getTitleOptimizationSystemRules };

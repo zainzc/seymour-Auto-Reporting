@@ -4,23 +4,23 @@ const OUTPUT_KEYS = Object.freeze([
   'reasoningSummary',
   'finalDisposition',
   'blockingIssues',
+  'claimDecisions',
   'titleReviewReason',
   'titleReviewNotes',
   'titleAction',
   'categoryPriorityDetails',
   'sideDecision',
-  'decisionCoverage',
+  'explicitQualifierDecisions',
   'vehicleDecision',
+  'productDecision',
+  'terminologyDecisions',
   'materialRestrictions',
   'restrictedTermDecisions',
-  'titleSegments',
-  'calculatedTitle',
-  'calculatedCharacterCount',
-  'ruleSelfAudit'
+  'titleSegments'
 ]);
 
 const PROMPT_SECTION_ORDER = Object.freeze([
-  'stablePolicy',
+  'evidencePolicy',
   'canonicalSystemRules',
   'outputContract',
   'canonicalListingContext',
@@ -40,6 +40,7 @@ const PROMPT_SECTION_ORDER = Object.freeze([
 const { selectTitleFitmentCandidates } = require('./titleOptimizationFitmentSelectionService');
 const { buildCanonicalListingContext } = require('./titleOptimizationCanonicalContextService');
 const { EVIDENCE_POLICY } = require('./titleOptimizationEvidencePolicy');
+const { buildSegmentContract } = require('./titleOptimizationSegmentContractService');
 
 function normalizeText(value) {
   if (Array.isArray(value)) return normalizeText(value[0]);
@@ -91,7 +92,41 @@ function sourceEvidence(listingResolution = {}, field) {
   };
 }
 
-function requiredDecisionCoverage(listingResolution = {}, titleFitmentCandidates = {}) {
+function phrasePattern(value) {
+  return new RegExp(`(^|[^a-z0-9])${normalizeText(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')}(?=$|[^a-z0-9])`, 'i');
+}
+
+function extractExplicitTitleQualifiers(currentTitle, restrictedRules = [], evidenceId = null) {
+  const title = normalizeText(currentTitle);
+  if (!title) return [];
+  const qualifiers = [];
+  const seen = new Set();
+  const add = (type, value) => {
+    const clean = normalizeText(value);
+    const key = `${type}:${clean.toLowerCase()}`;
+    if (!clean || seen.has(key)) return;
+    seen.add(key);
+    qualifiers.push({
+      id: `existing-title-qualifier-${String(qualifiers.length + 1).padStart(3, '0')}`,
+      type,
+      value: clean,
+      source: 'existingTitle',
+      evidenceId: evidenceId || null
+    });
+  };
+
+  for (const match of title.matchAll(/\b\d+(?:\.\d+)?L\b/gi)) add('engine-displacement', match[0]);
+  for (const match of title.matchAll(/\b(?:Thru|Through|From|After|Before|Up\s+To)\s+\d{1,2}\/\d{1,2}\/(?:\d{2}|\d{4})\b/gi)) {
+    add('build-date-cutoff', match[0]);
+  }
+  for (const rule of restrictedRules || []) {
+    const term = normalizeText(rule?.term);
+    if (term && phrasePattern(term).test(title)) add('configured-restricted-term', term);
+  }
+  return qualifiers;
+}
+
+function requiredDecisionCoverage(listingResolution = {}, titleFitmentCandidates = {}, restrictedRules = [], evidenceSources = []) {
   const side = sourceEvidence(listingResolution, 'side');
   const fitmentApplications = [];
   for (const candidate of titleFitmentCandidates?.eligibleCandidates || titleFitmentCandidates?.candidates || []) {
@@ -112,10 +147,19 @@ function requiredDecisionCoverage(listingResolution = {}, titleFitmentCandidates
   }
   const currentTitle = fieldValue(listingResolution, 'existingTitle') ||
     normalizeText(listingResolution?.resolved?.fields?.title?.resolvedValue);
+  const currentTitleEvidence = (evidenceSources || []).find(item =>
+    normalizeText(item?.evidence).toLowerCase() === normalizeText(currentTitle).toLowerCase());
   const partFitment = normalizeText(titleEvidence(listingResolution)?.partFitment?.value);
   const part = sourceEvidence(listingResolution, 'part');
   return {
-    instruction: 'Assess every listed item in the same response. Do not silently skip explicit side, a selected-row qualifier, or stronger product-identity evidence.',
+    instruction: 'Assess every listed item in the same response. Do not silently skip explicit side, an explicit existing-title qualifier, a selected-row qualifier, or stronger product-identity evidence.',
+    checklistIsExhaustive: false,
+    scopeInstruction: 'This extracted checklist is not a complete inventory of facts. Read the complete supplied title and selected fitment rows: identify every material configuration, exclusion, code and placement even when it is not extracted here. Classify meaning from evidence, not from membership in this checklist.',
+    explicitExistingTitleQualifiers: extractExplicitTitleQualifiers(
+      currentTitle,
+      restrictedRules,
+      normalizeText(currentTitleEvidence?.id) || null
+    ),
     explicitSideEvidence: [...side.candidates, ...side.conflicts]
       .filter(item => normalizeText(item?.value))
       .map((item, index) => ({
@@ -176,6 +220,7 @@ function terminologyRules(applicableRules = {}) {
     action: rule.action,
     replacementTerm: rule.replacementTerm ?? null,
     condition: rule.condition,
+    conditionConfig: rule.conditionConfig || null,
     appliesTo: rule.appliesTo
   }));
 }
@@ -301,21 +346,82 @@ function stablePolicy() {
   };
 }
 
+function productionCandidateWorkflowV2() {
+  return [
+    'Use only supplied evidence and applicable enabled UI configuration. Never invent a title fact, evidence ID, application, year, code, side, option, condition, or claim.',
+    'Select one advertised application before drafting. Preserve canonicalListingContext.vehicle.preferredYearScope exactly when it is non-null. When requiresApplicationResolution is true and advertisedYearScopes contains disconnected advertised year groups, preserve every supported group together in selectedApplication.yearRange using comma-separated four-digit scopes; never silently narrow them to one donor or structured year. Otherwise choose only a supplied allowedYearScope supported by cited application evidence.',
+    'The existing title is approved lower-priority evidence and the optimization starting point. Preserve its useful supported identity and qualifiers unless stronger supplied evidence or an applicable configured rule corrects them. Do not rewrite merely for cosmetic variation.',
+    'Apply every applicable supplied UI rule: selected Title Structure, System Rules, Prefix Rule, Category Rules, Terminology Rules, Synonyms, Restricted Terms, source priorities, and flag reasons. Do not apply disabled or unmatched rules. A rule controls behavior but is not listing evidence.',
+    'Part Fitment is title evidence. Text after Fits is advertised fitment; preserve the existing advertised vehicle and year scope when continuously supported. Never bridge gaps, expand coverage, or narrow to a donor year.',
+    'Resolve make and model together from the same selected advertised application. A structured brandMake is a source candidate, not permission to combine its make with a model from another application. Normalize compressed models only when supplied title or fitment evidence supports the clear model, and preserve all corroborated model names.',
+    'A broad category must not replace a specific supported product identity. Item Specifics values are evidence candidates, not automatic title content.',
+    'Resolve one concise product identity. Never stack an acronym with its expansion or duplicate synonyms: choose ECU or Engine Control Module, BCM or Body Control Module, ECM or Engine Control Module, and AC Control or Climate Control—not both forms.',
+    'A fact is required only when omission could misidentify the product or materially change compatibility, side, placement, selectable configuration, or supported advertised year scope. Verification alone does not make a fact required. For each requiredFact, detail explains the fact, titleText is the concise exact buyer-facing wording present in both titles, and protectedTokens contains only the exact numbers, codes, polarity words, cutoffs, sides, or actual threshold values that materially must appear somewhere in each complete title. Do not put evidence-row IDs, explanatory prose, redundant year tokens, or safely implicit wording in protectedTokens. Never replace an exact restriction with a vague placeholder such as VIN Limits. For a side-specific product, express one canonical side exactly once and it must remain in both titles; never duplicate equivalent wording such as Driver Left LH.',
+    'Split combined feature bundles into the smallest meaningful facts and classify each independently. Do not mark an entire feature bundle required. Navigation, RA4, 8.4 Touchscreen, Uconnect, and Bluetooth are verified eligible facts, not automatically mandatory. Optional omitted facts must not cause Needs Review.',
+    'Treat separate fitment clauses as alternative applications unless supplied evidence explicitly combines or selects them. Do not accumulate every compatible-row qualifier into one title. A variant-only fact outside the selected advertised application is not required.',
+    'Inspect every original clause in titleFitmentCandidates.sourceRows. Separate clauses are alternative variants and are not automatically cumulative. Do not claim a qualifier is shared unless every selected application supports it; then include it with concise supported wording. finalDisposition is the single semantic status.',
+    'Do not justify an omission with general automotive or product knowledge. Absence of a qualifier from a row is unknown. When available evidence cannot prove omission is safe for buyer selection, include it truthfully when possible; otherwise return Needs Review. If parsed fitment is unavailable, cite approved source evidence.',
+    'Preserve explicit polarity, build dates, VIN limits, exclusions, sides, and codes when they materially restrict the selected advertised application. Split independent facts into independent requiredFacts IDs.',
+    'For Engine and Transmission structures, engine size, engine code, VIN, transmission code, speed/type, and drivetrain may be non-applicable or safely optional. Do not create review solely because an optional specialized segment is blank. When an expected material engine fact is unresolved use Required engine fitment missing; for transmission use Transmission code cannot be verified.',
+    'Create optionalFacts only for verified, relevant, nonconflicting, useful, nonredundant details. A supported useful source-title optional receives priority over lower-value enrichment, but UI rules and stronger contrary evidence still control. Add one optional fact at a time in buyer-value order, recount the complete title after each addition, and stop before 80 characters. Never remove or demote a material side, fitment restriction, configuration, or product identity merely to make room for an optional fact.',
+    'Return exactly two independently usable natural eBay titles: BEST and SAFE_FALLBACK. Build both in the selected Title Structure order, omitting only genuinely non-applicable or optional segments. Each title itself must express the selected application and every required fact through the exact requiredFact.titleText, then end with the verified SKU exactly once. The selected application must be one atomic year, make, and model tuple: its year scope must be continuously covered by the exact application row IDs in selectedApplication.id; never combine a year range from one vehicle with make/model rows from another vehicle. Semantic completeness is established by the finished title and finalDisposition, not by a duplicate candidate-specific fact-ID checklist. Do not return fragments or rely on audit IDs to claim wording that is absent.',
+    'Before returning COMPLETED, perform a final consistency check against the actual candidate text: selected Title Structure order is respected; every requiredFact.titleText and every requiredFact.protectedTokens value appears in both titles; exact material restrictions remain exact; selectedApplication.productIdentity appears exactly once and no alternative acronym or expanded identity is added; side appears once in one canonical form; placement is not repeated; configured formatting such as AC versus A/C is followed; and no advertised make/model/year tuple was substituted. Repair the candidates in this same response when any check fails.',
+    'BEST is the authoritative optimized title. Runtime must use SAFE_FALLBACK only when BEST fails an objective runtime check such as the 80-character limit, SKU placement, supplied evidence IDs, or a configured restricted-term rule; runtime must not replace a valid BEST merely because fallback is shorter.',
+    'BEST may include the highest-value optional facts that fit. SAFE_FALLBACK must preserve the same required product identity and material compatibility, including every material side, fitment, placement, and configuration fact, while removing only the lowest-value nonessential optional facts, one optional fact at a time. Both must be at most 80 JavaScript-style characters including spaces and SKU.',
+    'Return NEEDS_REVIEW only for a genuine unresolved conflict in the selected advertised application, unavailable verified SKU, an unsatisfied applicable hard rule, or when no truthful SAFE_FALLBACK can fit within 80 characters. Optional omission, alternative compatible applications, and internal audit formatting are not review reasons.',
+    'For RETAIN_EXISTING, both titles must equal the existing title byte-for-byte and the title must already satisfy applicable rules, required facts, SKU, and length. Otherwise use REWRITE.',
+    'Keep titleReviewReason and titleReviewNotes concise. For review, state the one genuine unresolved issue and what requires confirmation. For completion, state the meaningful improvement or compliant retention without internal implementation details.',
+    'Use listing notes only when a note materially changes fitment, configuration, function, or what is included. Do not automatically include every note.',
+    'Always return supported generatedDescription and shortDescription. Easy installation, included components, warranty, condition, testing, completeness, rebuilding, and remanufacture require explicit supplied evidence.'
+  ];
+}
+
+function productionSingleTitleWorkflowV3() {
+  return [
+    'Use only supplied evidence and applicable enabled UI configuration. Never invent a title fact, evidence ID, application, year, code, side, option, condition, or claim.',
+    'Select one advertised application scope before drafting. selectedApplicationScope.applicationIds may contain multiple supplied application rows when together they support the advertised vehicle and year scope, including disconnected advertised year groups when the existing title truthfully advertises them. selectedApplicationScope.titleText must be copied exactly from finalTitle and must contain the concise complete advertised year, make, model, and product identity representation. Preserve canonicalListingContext.vehicle.preferredYearScope when supported. Never narrow to one donor row or structured year, bridge unsupported years, widen coverage, or combine different vehicles.',
+    'The existing title is approved lower-priority evidence and the optimization starting point. Preserve its useful supported identity and qualifiers unless stronger supplied evidence or an applicable configured rule corrects them. Do not rewrite merely for cosmetic variation.',
+    'Apply every applicable supplied UI rule: selected Title Structure, System Rules, Prefix Rule, Category Rules, Terminology Rules, Synonyms, Restricted Terms, source priorities, and flag reasons. Do not apply disabled or unmatched rules. A rule controls behavior but is not listing evidence.',
+    'Part Fitment is title evidence. Text after Fits is advertised fitment; preserve the existing advertised vehicle and year scope when supported. Never bridge gaps or expand coverage. Inspect every original clause in titleFitmentCandidates.sourceRows. Separate clauses are alternative variants and are not automatically cumulative. An alternative application must not contribute claims to the selected advertised scope.',
+    'Resolve make and model together from the same selected advertised application scope. A structured brandMake is a source candidate, not permission to substitute or narrow the advertised vehicle. Normalize compressed models only when supplied title or fitment evidence supports the clear model and preserve all corroborated model names. A broad category must not replace a specific supported product identity. Item Specifics values are evidence candidates, not automatic title content.',
+    'Resolve one concise product identity. Never stack an acronym with its expansion or duplicate synonyms: choose ECU or Engine Control Module, BCM or Body Control Module, ECM or Engine Control Module, and AC Control or Climate Control, not both forms.',
+    'A fact is required only when omission could misidentify the product or materially change compatibility, side, placement, selectable configuration, or supported advertised year scope. Verification alone does not make a fact required. Split a combined feature bundle into the smallest meaningful facts, classify each independently, and do not mark an entire feature bundle required. Navigation, RA4, 8.4 Touchscreen, Uconnect, and Bluetooth are verified eligible facts, not automatically mandatory. Optional omitted facts must not cause Needs Review.',
+    'For every required fact, fact describes the semantic requirement and titleText must be copied exactly from finalTitle as its one concise buyer-facing representation. titleText is the only required-fact title representation. Cite supplied evidence IDs. Never put a verbose source phrase in titleText when finalTitle uses a shorter supported representation. Do not create explanatory duplicate text or protected token lists. Split independent facts into independent requiredFacts IDs.',
+    'For a side-specific product, express one canonical side exactly once and it must remain in the final title. Preserve exact material polarity, build dates, VIN limits, exclusions, sides, and codes. Do not claim a qualifier is shared unless every selected application supports it; include it with concise supported wording only then. Never replace an exact restriction with a vague placeholder.',
+    'Create optionalFacts only for verified, relevant, nonconflicting, useful, nonredundant details. Mark included=true only when the fact adds buyer value and fits after all required content. Add one optional fact at a time in buyer-value order, recount the complete title after each addition, and stop before 80 characters. If a draft exceeds 80, remove all included optional facts in reverse buyer-value order, recounting after each removal; then shorten required titleText only with a supplied or configured meaning-preserving equivalent. Never drop a required semantic fact.',
+    'For Engine and Transmission structures, engine size, engine code, VIN, transmission code, speed/type, and drivetrain may be non-applicable or safely optional. Do not create review solely because an optional specialized segment is blank. When an expected material engine fact is unresolved use Required engine fitment missing; for transmission use Transmission code cannot be verified. If parsed fitment is unavailable or malformed, cite approved source evidence rather than guessing.',
+    'Evaluate Category Rule details independently and use only verified details. Unsupported category details are optional and their omission alone is not Needs Review.',
+    'For AI Evidence Check terms, no separate human approval is required. For each configured term matched anywhere in finalTitle, return one restrictedTermDecision keyed by that exact configured term, even when it appears inside a longer phrase such as Complete Assembly. Set used=true only with evidenceVerified=true and supplied evidence IDs. Never Introduce terms must not appear.',
+    'Return one final title, finalTitle. Follow the selected Title Structure order, include the selected scope and every requiredFact.titleText, use only included optional facts, remain at most 80 JavaScript-style characters including spaces, and end with the verified SKU exactly once.',
+    'Before returning COMPLETED, inspect finalTitle itself: every requiredFact.titleText is copied exactly from finalTitle and each requiredFact.fact remains represented; the selected scope is represented truthfully; product identity appears once; side and placement are not duplicated; AC formatting follows configuration; every matched configured restricted term has its exact decision; the actual finalTitle length is at most 80 characters; and SKU appears exactly once at the end. Repair finalTitle and its audit fields together in this same response when any check fails.',
+    'finalDisposition is the single semantic status and decision. Do not justify an omission with general automotive or product knowledge. Absence of a qualifier from a row is unknown. Omission reasons must stay within supplied fitment evidence: when available evidence cannot establish that omission is safe for buyer selection, include it truthfully when possible; otherwise return Needs Review. Return NEEDS_REVIEW only for a genuine unresolved evidence conflict, unsupported advertised application, unavailable verified SKU, unsatisfied applicable hard rule, or when no truthful required title can fit within 80 characters. Optional omission, alternate compatible applications, and audit formatting are not review reasons.',
+    'For RETAIN_EXISTING, finalTitle must equal the existing title byte-for-byte and already satisfy all applicable rules, required facts, SKU, and length. Otherwise use REWRITE.',
+    'Keep titleReviewReason and titleReviewNotes concise. For review, state one genuine unresolved issue and what needs confirmation. For completion, state the meaningful improvement or compliant retention without internal implementation details.',
+    'Use listing notes only when a note materially changes fitment, configuration, function, or what is included. Do not automatically include every note.',
+    'Always return supported generatedDescription and shortDescription. Easy installation, included components, warranty, condition, testing, completeness, rebuilding, and remanufacture require explicit supplied evidence.'
+  ];
+}
+
 function compactTitleWorkflowInstructions() {
   return [
+    'AI has selection priority for the Year / Year Range segment using the supported advertised application. A single structured year is evidence, not a mandatory final title year. Preserve supported advertised coverage; a donor year alone cannot select or narrow compatibility. Follow the selectedTitleStructure segments strictly using their configured order without inventing values.',
+    'Do not keep raw fitment wording when configured fields separately represent it. Request review for genuine unresolved material uncertainty or when no truthful title preserving material details can fit within 80 characters; optional enrichment is never a reason to lose material facts.',
+    'Ordinary compatibility rows for other applications are not a genuine contradiction and do not by themselves require review of the selected advertised application.',
     'Step 1: Audit the existing title before drafting. Compare it with trusted evidence, source priority, every applicable UI rule, selectedTitleStructure, the 80-character maximum, and SKU exactly once at the end. RETAIN_EXISTING only when the existing title itself contains every required configured segment, every material qualifier for its advertised scope, the verified SKU, no unsupported claim, and no clearly useful supported improvement. Otherwise use REWRITE with the complete supported titleSegments in this same response. Retain a compliant title byte-for-byte; do not rewrite for cosmetic variation or merely to show that AI worked. In RETAIN_EXISTING, titleSegments must accurately map the retained buyer-facing wording. Retaining still requires generatedDescription and shortDescription.',
-    'Step 2: Resolve facts from supplied evidence only. Part Fitment is title evidence. Prefer the highest-priority direct source sufficiently specific to the fact; the existing title is evidence to assess, not an automatic override. Treat each existing-title detail as a carry-forward candidate, not automatically as a verified fact. Preserve a useful supported, non-conflicting existing-title detail before adding new synonym, category, or other optional enrichment. If higher-priority or more-specific evidence contradicts it, omit or correct it. The existing title alone cannot authorize a Manufacturer Part Number or a restricted claim. Use configured Terminology Rules or Synonyms only as approved equivalents. Resolve make and model together from the same selected advertised application; a structured brandMake is a source candidate, not permission to combine its make with a different fitment model. Put the selected make in Make and selected model in Model, preserving their supported wording unless an exact configured replacement applies. Never invent. Manufacturer Part Number requires an approved structured MPN source; current/raw title, SKU, IPN, and Hollander alone cannot authorize it. Treat generic Item Specifics Features as optional evidence, not a required title detail. Evaluate listingNoteEvidence optionally: preserve a note only when it materially changes fitment, configuration, function, or what is included; do not automatically include every note.',
-    'Step 3: Select one advertised application before optimizing wording. Text after Fits is advertised fitment; text before Fits is donor context. Treat canonicalListingContext.vehicle.allowedYearScopes as the supplied choices and use preferredYearScope whenever it is non-null. Do not construct a different range. Preserve the existing advertised vehicle and year scope when supplied fitment supports it; do not expand to every compatible year or application merely because it is available. vehicleDecision must describe exactly the application and rows represented by the final advertised title, not compatible alternatives excluded from it. Inspect every original clause in titleFitmentCandidates.sourceRows: qualifiers inside one clause belong together, while separate clauses are alternatives and are not automatically cumulative. Preserve a supported advertised range with continuous cited coverage; do not drop verified advertised years. Never bridge gaps, combine different makes/models, expand coverage, or let a donor/structured single year silently narrow it. For REWRITE use four-digit year formatting such as 2007 or 2007-2009; short forms such as 07-09 are allowed only inside a byte-for-byte RETAIN_EXISTING title. Use currentTitleYearFallback only when Part Fitment is unavailable.',
-    'Step 4: Resolve vehicle and qualifier scope. Preserve the supported advertised scope first; do not widen it to every compatible application. Compatible applications outside that scope are NOT_APPLICABLE and must not create review work. Use requiredDecisionCoverage as an audit checklist, not as an independent reason for Needs Review. Return fitmentRowAssessments for cited rows and inspect explicit phrases, but missing duplicate audit metadata alone is not a buyer-facing blocker. For each qualifier that actually applies to the advertised year/make/model scope, decide whether omission changes compatibility or buyer selection. Scope build-date cutoffs, VIN splits, engines, transmissions, body styles, trims, cab/door variants, included/excluded components, and configuration to their exact rows, years, and variants; scope all material qualifiers to their exact rows, years, and variants. Do not justify an omission with general automotive or product knowledge. Absence of a qualifier from a row is unknown, not proof that it applies or does not apply, and do not claim a qualifier applies to every selected row unless each cited row supports it. Include a material qualifier with concise supported wording whenever that produces a truthful title within 80 characters. If available evidence cannot resolve whether omission would materially change compatibility or buyer part selection, include it truthfully when possible; otherwise return Needs Review. If it cannot fit, narrow the advertised scope to a supported application when doing so preserves the existing advertised scope. Use BLOCKING only when supplied evidence leaves a genuine unresolved conflict, malformed, impossible, or internally inconsistent material fitment, or no truthful supported title can be produced. Use SAFE_TO_OMIT for nonmaterial details and NOT_APPLICABLE for excluded applications. Never request review merely because a title is being upgraded, rewritten, retained, or because an audit field is incomplete.',
+    'Step 2: Resolve facts from supplied evidence and configured source priority. Part Fitment is title evidence. The existing title is approved lower-priority evidence, not an automatic override. An ordinary existing-title detail may be verified from its own supplied title evidence when relevant, coherent, and no stronger source contradicts it; lack of repetition in another source is not a contradiction. When higher-priority evidence contradicts it, the higher-priority value wins. Preserve a useful non-conflicting existing-title detail before optional enrichment. The existing title alone cannot authorize a Manufacturer Part Number or evidence-controlled restricted claim. Use configured equivalents only. Resolve make and model together from the same selected advertised application. A structured brandMake is a source candidate, not permission to combine its make with a different fitment model. Preserve supported wording unless an exact configured replacement applies. Manufacturer Part Number requires an approved structured MPN source; current/raw title, SKU, IPN, and Hollander cannot authorize it. Item Specifics values are evidence candidates, not automatic title content. Generic Item Specifics Features are optional evidence. Preserve listingNoteEvidence only when it materially changes fitment, configuration, function, or what is included. Do not automatically include every note.',
+    'Step 3: Select the advertised vehicle and year scope before optimizing wording. Text after Fits is advertised fitment; text before Fits is donor context. Treat canonicalListingContext.vehicle.allowedYearScopes as the supplied choices and use preferredYearScope whenever it is non-null. Do not construct a different range. Preserve the existing advertised vehicle and year scope when supplied fitment supports it; do not expand to every compatible year or application merely because it is available. vehicleDecision must cite every supplied application row represented by that advertised scope. Inspect every original clause in titleFitmentCandidates.sourceRows: qualifiers inside one clause belong together, while separate clauses are alternative variants and are not automatically cumulative. Preserve a supported advertised range with continuous cited coverage; do not drop verified advertised years. Never bridge gaps, combine different makes/models, expand coverage, or let a donor/structured single year silently narrow it. For REWRITE use four-digit year formatting such as 2007 or 2007-2009; short forms such as 07-09 are allowed only inside a byte-for-byte RETAIN_EXISTING title. Use currentTitleYearFallback only when Part Fitment is unavailable.',
+    'Step 4: Resolve vehicle and qualifier scope. Preserve the supported advertised scope first; do not widen it to every compatible application. Compatible applications outside that scope are NOT_APPLICABLE and must not create review work. Use requiredDecisionCoverage as an audit checklist, not as an independent reason for Needs Review. Return fitmentRowAssessments for every cited row: rows with appliesToAdvertisedTitle=true form the authoritative selected-application set used for shared-fact coverage. Set appliesToAdvertisedTitle=true for only one otherwise compatible variant only when stronger supplied item-specific evidence uniquely selects that variant; ordinary compatibility-row citation alone is not stronger selection evidence. Missing duplicate audit metadata alone is not a buyer-facing blocker. For the selected year or year range, include a fitment fact only when it is shared by every application covered by that advertised scope. For a selected single year, compare only applications that cover that year. Split shared facts and variant-specific facts into separate atomic contentUnits: for example, 2.4L may be shared while ED8 PZEV and ED6 Federal are mutually exclusive variants. Variant-specific facts are NOT_APPLICABLE to the shared title unless stronger supplied item-specific evidence uniquely selects that variant. Scope build-date cutoffs, VIN splits, engines, transmissions, body styles, trims, cab/door variants, included/excluded components, and configuration to their exact rows, years, and variants. Return a materialRestrictions decision for every distinct qualifier in the selected advertised scope; merely listing it in fitmentRowAssessments is not a decision. Never concatenate mutually exclusive or variant-specific application phrases into one title. claimDecisions and titleSegments must agree; claim metadata cannot promote a contentUnit whose required value is false. Do not justify an omission with general automotive or product knowledge. Absence of a qualifier from a row is unknown, not proof that it applies or does not apply, and do not claim a qualifier is shared unless every selected application supports it. Include a shared material qualifier with concise supported wording whenever that produces a truthful title within 80 characters. If available evidence cannot resolve whether omission would materially change compatibility or buyer part selection, include it truthfully when possible; otherwise return Needs Review. Use BLOCKING only when supplied evidence leaves a genuine unresolved conflict, malformed, impossible, or internally inconsistent material fitment, or no truthful supported title can be produced. Use SAFE_TO_OMIT for nonmaterial details and NOT_APPLICABLE for excluded applications and variant-only facts. Never request review merely because a title is being upgraded, rewritten, retained, or because an audit field is incomplete.',
+    'Return explicitQualifierDecisions for every explicitExistingTitleQualifiers id as INCLUDED, SAFE_TO_OMIT, BLOCKING, or NOT_APPLICABLE, citing supplied evidence and its title unit when included. An ordinary material existing-title qualifier may be INCLUDED from its own supplied title evidence when no higher-priority source contradicts it; no repeated source is required. A genuine unresolved contradiction or uncertain material omission is BLOCKING. SAFE_TO_OMIT requires evidence of nonmateriality. Carry-forward never authorizes MPN or evidence-controlled claims. Remove unsupported optional testing, warranty, rebuilt, remanufactured, completeness, or condition claims without blocking when removal does not change buyer selection. Assess every explicit qualifier, including production/build dates, and never silently drop one.',
     'Step 5: Resolve side and placement independently. Side means Left/Right, Driver/Passenger, LH/RH; placement means Front/Rear/Upper/Lower. When requiredDecisionCoverage.explicitSideEvidence is nonempty, sideDecision must cite every assessed explicitSideEvidence id and use INCLUDED, SAFE_TO_OMIT, or BLOCKING with an explanation; it may not be NOT_APPLICABLE. A verified side that changes buyer selection is INCLUDED in a non-removable title segment, or BLOCKING if it cannot fit safely. SAFE_TO_OMIT is allowed only when the supplied evidence establishes that omission cannot mislead selection. Never infer side from IPN, part number, or common usage. Higher-priority explicit evidence wins; unresolved opposite sides require Needs Review.',
     'Step 6: Apply configured identity rules. deterministicTitlePart from a Prefix Rule is authoritative. A broad category is classification context and must not replace a specific supported product identity from the existing title or direct listing evidence; preserve the specific identity unless stronger direct evidence or an authoritative configured Prefix Rule contradicts it. Evaluate every Category Rule priority detail separately against supplied evidence or an applicable configured equivalent; return exactly one categoryPriorityDetails decision per configured detail, cite the exact evidence ID and excerpt when verified, and use only verified details. Unsupported category details are optional and their omission alone is not Needs Review. Synonym enrichment is optional and must never override product identity, fitment, or safety.',
-    'Step 7: Apply Restricted Terms exactly as configured. Never introduce never-introduce or remove-noise terms. Preserve must-preserve terms semantically unless stronger evidence makes the existing claim unsafe. Return restrictedTermDecisions only for configured terms actually used in the title assembled from titleSegments. For AI Evidence Check terms, no separate human approval is required: use a term only when supplied listing evidence supports it, then return one decision with evidenceVerified=true, the exact supplied evidence ID, and supporting excerpt. A configured rule or unsupported existing-title claim is not evidence.',
-    'Step 8: Build canonical titleSegments using selectedTitleStructure. Return every required segment with selection, evidenceVerified, evidenceIds, removable, and retentionPriority. evidenceIds contains every exact supplied evidence ID supporting the value; use an empty array only for configured literals, verified SKU, or omitted segments. REQUIRED segments and segments carrying material identity or fitment use removable=false. OPTIONAL_SELECTED may use removable=true only when omission is nonmaterial and safe. OPTIONAL_OMITTED has an empty value. When space is needed, remove eligible segments with the lowest retentionPriority first. Runtime assembles segments in configured order and appends the verified SKU once.',
-    'Step 9: Optimize within the single supplied titleBudget. Reserve SKU first and choose the final set in this response. Allocate space to supported vehicle identity, product identity, and material qualifiers before optional MPN, repeated side synonyms, category enrichment, or wider optional coverage. Use concise truthful wording supported by the same evidence. Remove duplicate wording, optional enrichment, and optional MPN before buyer-critical facts; always remove optional MPN before material qualifiers. Assemble the exact segment values plus SKU into calculatedTitle and return its literal JavaScript-style character count in calculatedCharacterCount. Revise before returning when the count exceeds 80. Runtime may remove only OPTIONAL_SELECTED segments explicitly marked removable=true. If non-removable content cannot fit within 80 characters after removing all lower-priority content, add one precise blockingIssue and use finalDisposition NEEDS_REVIEW.',
+    'Step 7: Apply Restricted Terms exactly as configured to both titles and descriptions. Never introduce never-introduce or remove-noise terms in calculatedTitle, generatedDescription, or shortDescription. Preserve must-preserve terms semantically unless stronger evidence makes the existing claim unsafe. Return restrictedTermDecisions only for configured terms actually used in the title assembled from titleSegments. For AI Evidence Check terms, no separate human approval is required: use a term only when supplied listing evidence supports it, then return one decision with evidenceVerified=true, the exact supplied evidence ID, and supporting excerpt. If an unsupported optional AI Evidence Check claim already appears in the existing title, remove it safely without BLOCKING unless its removal changes buyer selection. An existing title containing an unsupported restricted claim requires titleAction REWRITE with clean final titleSegments; never RETAIN_EXISTING while calculatedTitle or the retained title still contains that unsupported claim. A configured rule or unsupported existing-title claim is not evidence.',
+    'Step 8: Build the minimal sufficient title through canonical titleSegments using selectedTitleStructure. Return every required segment with selection, evidenceVerified, evidenceIds, removable, and retentionPriority. A value being verified alone is not a reason to include it. Classify optional content by buyer impact: include and protect material compatibility or identity details; consider useful nonmaterial details only after the complete required and material title fits; omit redundant, cosmetic, generic, unsupported, or lower-value enrichment. evidenceIds contains every exact supplied evidence ID supporting the value; use an empty array only for configured literals, verified SKU, or omitted segments. REQUIRED segments and segments carrying material identity or fitment use removable=false. OPTIONAL_SELECTED may use removable=true only when omission is nonmaterial and safe. OPTIONAL_OMITTED has an empty value. Search across all title segments before adding a qualifier and never duplicate or represent the same fact twice in different segments. Runtime assembles segments in configured order and appends the verified SKU once.',
+    'For confirmed Engine and Transmission structures, assess specialized evidence explicitly. Engine size, engine code, and VIN plus transmission code, speed/type, and drivetrain may be non-applicable or safely optional when the supplied listing does not establish that the value is expected for buyer selection; do not create review solely because an optional specialized segment is blank. When supplied evidence establishes that an Engine size/code/VIN is expected and material but it cannot be verified, use BLOCKING with Required engine fitment missing. When a Transmission code is expected and material but cannot be verified, use BLOCKING with Transmission code cannot be verified. Include a verified expected value when truthful and within the title budget. Do not infer an expected value from category or prefix alone.',
+    'Step 9: Optimize incrementally within the single supplied titleBudget. Reserve SKU first. Allocate space to supported vehicle identity, product identity, and material qualifiers before optional content. Assemble required identity and material qualifiers, remove duplicate wording, optional enrichment, and optional MPN where necessary, and recount; always remove optional MPN before material qualifiers. An MPN is useful optional identification and must never displace an applicable fitment qualifier. Rank remaining useful optional candidates by buyer value and add each optional candidate one at a time, recounting the complete title after every addition. Stop adding optional content when the next candidate would exceed 80 characters; mark that candidate OPTIONAL_OMITTED rather than selecting several details and repairing the result afterward. Optional MPN, repeated side synonyms, category enrichment, cosmetic attributes, generic filler, and wider optional coverage never displace supported vehicle identity, product identity, or material qualifiers. Use concise truthful wording supported by the same evidence. Assemble the exact segment values plus SKU into calculatedTitle and return its literal JavaScript-style character count in calculatedCharacterCount. Revise before returning when the count exceeds 80; runtime character counting is authoritative. Runtime may remove only OPTIONAL_SELECTED segments explicitly marked removable=true, one at a time with a recount after each removal. If non-removable content cannot fit within 80 characters after removing all lower-priority content, add one precise blockingIssue and use finalDisposition NEEDS_REVIEW.',
     'Step 10: Return one unambiguous disposition for each applicable qualifier, and use NOT_APPLICABLE for each assessed qualifier outside the advertised title. INCLUDED identifies the concise title wording carrying a material qualifier. SAFE_TO_OMIT means omission does not change buyer selection. BLOCKING is reserved for a genuine unresolved advertised-scope conflict, not missing audit metadata, a supported rewrite, an upgrade, or a compliant retained title. A description-only disclosure is not inclusion. Return evidenceIds and exact scope when available. Repair inconsistent audit fields before returning. COMPLETED requires zero genuine blockingIssues and zero genuinely BLOCKING qualifiers.',
     'Step 11: Return vehicleDecision from the selected supplied application with resolved, make, model, yearRange, evidenceIds, source, evidence, and reason. Choose yearRange exactly from canonicalListingContext.vehicle.allowedYearScopes and prefer preferredYearScope when supplied. Put every selected eligible/source row ID in evidenceIds exactly; evidence IDs are authoritative and runtime retrieves their exact text, so source and evidence are explanatory only. When parsed rows are unavailable, cite approved source evidence. AI_SELECTION_REQUIRED means code found no exact model match, not that a conflict is proven. Normalize compressed models only when current-title or Part Fitment evidence corroborates the clear names, and preserve all corroborated model names. Never switch vehicles because another compatibility row exists.',
     'Step 12: Set one finalDisposition. Return Needs Review only for a genuine unresolved material conflict, unsupported advertised application, unavailable SKU, malformed material fitment, an unsatisfied hard configured rule, or when no truthful title can preserve buyer-critical details within 80 characters. A supported rewrite, broader available compatibility, retained compliant title, optional omission, or incomplete duplicate audit metadata is never by itself a blocker. Solve the title in this response whenever supplied evidence allows it. Otherwise use COMPLETED with an empty blockingIssues array.',
-    'Step 13: Final audit title and descriptions together. SUPPORTS_EXISTING and UPGRADE product identity decisions should cite supplied evidence. UPGRADE should use REWRITE when the stronger identity is supported and safe. Do not widen a supported advertised scope merely because additional compatible applications exist. RETAIN_EXISTING is invalid only when the retained buyer-facing title violates an applicable rule, conflicts with stronger evidence, or omits a material qualifier for its own advertised scope. Every factual description claim must agree with selected evidence and calculatedTitle. Repair contradictions before returning. finalDisposition is the single semantic status; audit metadata reports reasoning but must not invent a second status.',
+    'Step 13: Final audit title and descriptions together. Audit calculatedTitle, titleSegments, generatedDescription, and shortDescription as one evidence-consistent output. SUPPORTS_EXISTING and UPGRADE product identity decisions should cite supplied evidence. UPGRADE should use REWRITE when the stronger identity is supported and safe. Do not widen a supported advertised scope merely because additional compatible applications exist. RETAIN_EXISTING is invalid only when the retained buyer-facing title violates an applicable rule, conflicts with stronger evidence, or omits a material qualifier for its own advertised scope. Every factual description claim must agree with selected evidence and calculatedTitle. Title and description claims must use the same evidence status: do not assert a detail in generatedDescription or shortDescription when it is unverified in the title decisions, and do not call a supported title detail unverified while asserting it in a description. Do not invent included components, exclusions, warranty, condition, testing, accessories, or installation claims that are not explicitly supported by supplied evidence. Do not claim easy installation without explicit supplied evidence. Included components, accessories, and installation hardware require explicit supplied evidence. A warranty requires explicit supplied evidence establishing its exact duration and scope. Condition words such as Used, New, Rebuilt, and Remanufactured require explicit supplied evidence; category conventions and assumptions are not evidence. A verified useful existing-title detail should be retained in its applicable segment when space permits. Repair contradictions before returning. finalDisposition is the single semantic status; audit metadata reports reasoning but must not invent a second status.',
     'Step 14: Return valid JSON once using the complete output contract and only final titleSegments, never an intermediate title. Never wrap an evidence citation in quotation marks, apostrophes, backticks, or smart quotes; return the exact excerpt directly. Keep ruleSelfAudit honest and consistent with the assembled title. Keep titleReviewNotes user-facing, at most 240 characters and two short sentences: for Completed state the change or compliant retention and one key reason; for Needs Review state the exact unresolved issue and what must be confirmed. Do not repeat routine checks or internal reasoning.'
   ];
 }
@@ -325,9 +431,11 @@ function outputContract() {
     responseFormat: 'valid JSON only',
     requiredJsonKeys: [...OUTPUT_KEYS],
     titleSegmentsAreCanonical: true,
+    runtimeRendersCanonicalIdentityAndLiterals: true,
     finalTitleAssembledByRuntime: true,
     titleActionValues: ['RETAIN_EXISTING', 'REWRITE'],
-    titleSegmentDecisionFields: ['key', 'value', 'selection', 'evidenceVerified', 'evidenceIds', 'removable', 'retentionPriority'],
+    titleSegmentDecisionFields: ['key', 'contentUnits', 'selection', 'evidenceVerified', 'evidenceIds', 'removable', 'retentionPriority'],
+    renderingContractVersion: 3,
     titleSegmentSelectionValues: ['REQUIRED', 'OPTIONAL_SELECTED', 'OPTIONAL_OMITTED'],
     finalDispositionValues: ['COMPLETED', 'NEEDS_REVIEW'],
     qualifierDispositionValues: ['INCLUDED', 'SAFE_TO_OMIT', 'BLOCKING', 'NOT_APPLICABLE'],
@@ -359,6 +467,12 @@ function titleBudget(listingResolution = {}, applicableRules = {}) {
     reservedSkuCharacters: reservedSku.length,
     separatorCharacters,
     availableBeforeSku: Math.max(0, 80 - reservedSku.length - separatorCharacters),
+    canonicalSideValues: { left: 'Driver Left LH', right: 'Passenger Right RH' },
+    canonicalSideCharacters: { left: 14, right: 18 },
+    configuredLiteralValues: (applicableRules?.titleStructure?.selected?.segments || [])
+      .filter(segment => segment.kind === 'literal').map(segment => ({ key: segment.key,
+        value: normalizeText(segment.label), characters: normalizeText(segment.label).length })),
+    authoritativePart: normalizeText(applicableRules?.deterministicTitlePart?.value) || null,
     instruction: 'Build required segments first, then select only optional segments that fit in this budget in the first response.'
   };
 }
@@ -378,8 +492,8 @@ function skuGuidance(applicableRules = {}) {
   const sr06 = (applicableRules.systemRules || []).find(rule => rule.id === 'SR-06') || applicableRules.prefixRule?.systemRule || null;
   return {
     summary: 'SKU exactly once at the end; applicable #SKU exception follows canonical SR-06.',
-    skuSystemRule: sr05 ? stripVolatile(sr05) : null,
-    hashSkuExceptionRule: sr06 ? stripVolatile(sr06) : null,
+    skuSystemRuleId: sr05?.id || null,
+    hashSkuExceptionRuleId: sr06?.id || null,
     deterministicRewriteInThisPhase: false
   };
 }
@@ -500,7 +614,6 @@ function buildTitleOptimizationRuntimePrompt({ runtimeSnapshot = {}, listingReso
 
   const userPayload = {
     sectionOrder: [...PROMPT_SECTION_ORDER],
-    stablePolicy: stablePolicy(),
     evidencePolicy: [...EVIDENCE_POLICY],
     sourcePriority: (runtimeSnapshot?.sections?.sourcePriority?.items || [])
       .filter(row => row.enabled !== false && !row.deletedAt).map(stripVolatile),
@@ -511,9 +624,51 @@ function buildTitleOptimizationRuntimePrompt({ runtimeSnapshot = {}, listingReso
       yearFormatting: yearFormattingPolicy(),
       skuGuidance: skuGuidance(applicableRules),
       selectedTitleStructure: selected,
+      segmentContract: buildSegmentContract(selected?.segments || []),
       listingClassification: applicableRules.listingClassification || null,
       terminologyRules: terms,
       synonymEnrichment: { enabled: synonyms.enabled, optional: true, neverOverrideSafetyOrFitment: true },
+      optionalSelection: {
+        minimumIndependentSources: 1,
+        preferSupportedSourceTitleDetails: true,
+        preferVerifiedSourceTitleFacts: true,
+        selectMinimalUsefulSet: true,
+        requireBuyerValue: true,
+        omissionMustPreserveIdentityAndFitment: true,
+        appliesToRequiredFacts: false,
+        insufficientOptionalEvidenceCreatesReview: false
+      },
+      factClassification: {
+        verificationEstablishesEligibilityNotNecessity: true,
+        splitCompositeEvidenceIntoAtomicFacts: true,
+        requiredOnlyWhenOmissionChangesIdentityOrCompatibility: true,
+        optionalOmissionAloneCreatesReview: false
+      },
+      titlePlanning: {
+        strategy: 'required-first-budgeted-optionals',
+        maximumOptionalFacts: null,
+        runtimeRemovalIsFallbackOnly: true,
+        reductionGuidance: 'Remove duplicate wording, optional enrichment, and optional MPN before material qualifiers.',
+        requiredPlanningOrder: [
+          'reserve-runtime-rendered-values-and-sku',
+          'select-supported-required-identity-and-material-fitment',
+          'render-concisely-within-hard-limit',
+          'consider-optional-facts-one-at-a-time',
+          'stop-before-next-optional-fact-exceeds-budget'
+        ],
+        optionalFactRequirements: {
+          verified: true,
+          applicableToSelectedListing: true,
+          buyerValue: true,
+          nonredundant: true,
+          fitsRemainingBudget: true
+        },
+        optionalFactPriority: {
+          verifiedSourceTitlePresence: 'preferred',
+          sourceTitleUsesConfiguredAuthority: true,
+          applicableUiRulesRemainAuthoritative: true
+        }
+      },
       synonyms: synonyms.rules,
       prefixRule: prefix,
       categoryRules: cats,
@@ -581,7 +736,12 @@ function buildTitleOptimizationRuntimePrompt({ runtimeSnapshot = {}, listingReso
           'Do not keep raw fitment wording in titleSegments when the selected structure has separate fields for that information.'
         ]
     },
-    requiredDecisionCoverage: requiredDecisionCoverage(listingResolution, titleFitmentCandidates),
+    requiredDecisionCoverage: requiredDecisionCoverage(
+      listingResolution,
+      titleFitmentCandidates,
+      Object.values(restricted.groups).flat(),
+      evidenceSources
+    ),
     canonicalListingContext,
     outputContract: outputContract(),
     resolvedListing: {
@@ -608,14 +768,128 @@ function buildTitleOptimizationRuntimePrompt({ runtimeSnapshot = {}, listingReso
     unresolved: applicableRules.unresolved || []
   };
 
-  if (!bypass) userPayload.titlePolicy.instructions = compactTitleWorkflowInstructions();
+  if (!bypass) {
+    userPayload.titlePolicy.instructions = compactTitleWorkflowInstructions().map(instruction => instruction
+      .replace('Assemble the exact segment values plus SKU into calculatedTitle and return its literal JavaScript-style character count in calculatedCharacterCount.',
+        'Assemble the exact segment values plus SKU internally and check its literal JavaScript-style character count. Return titleSegments only; runtime produces the final title and count.')
+      .replace(/calculatedTitle/g, 'the assembled title'));
+    userPayload.titlePolicy.instructions.push(
+      'Budget the actual runtime rendering before choosing optional content. Side renders as Driver Left LH or Passenger Right RH when applicable; Prefix Rule part replacements and configured literal labels render exactly. Reserve the full year/make/model, canonical side, authoritative part, material qualifiers, spaces, and final SKU first. titleSegments define the title. Do not count a shorter side or part phrase that runtime will expand.',
+      'Return only canonical contentUnits for title wording; do not output a separate segment value or compactValue. For a complete unit, shortText may supply a shorter evidence-supported equivalent preserving its entire identity, compatibility, exclusions, year scope, and buyer meaning, or empty string when none exists. Never alter a code, date, numeric identifier, or negative condition. Required segments remain non-removable. Resolve the complete title within 80 in this response by choosing concise mandatory wording before optional enrichment.'
+    );
+    userPayload.titlePolicy.instructions.push(
+      'Return claimDecisions as REQUIRED, OPTIONAL, NOT_APPLICABLE, or BLOCKING. Claim text is audit metadata, never title wording; only contentUnits may be rendered. Bind claims by segmentKey/unitIndex without altering text. Alternative applications must not contribute claims; year-scoped facts must remain scoped. An ordinary source-title fact is verified at its configured lower authority when uncontradicted; it cannot override stronger evidence or authorize protected claims. COMPLETED requires no BLOCKING claims and empty blockingIssues.'
+    );
+    userPayload.titlePolicy.instructions.push(
+      'The runtime owns segmentContract.runtimeRenderedKeys: do not return Year, Make, Model, Side, SKU or required literal segments in titleSegments. Provide vehicle identity once in vehicleDecision and supported side once in sideDecision; runtime renders those at the configured positions. Do not return Part either when deterministicTitlePart supplies it. Return only editable product/detail/descriptor/MPN fields. For INCLUDED materialRestrictions and explicitQualifierDecisions, titleUnitRefs must point to the exact existing editable segmentKey and zero-based unitIndex containing the fact. Do not return titleRepresentation or titleSegmentKeys prose; runtime derives them from the referenced units. Omitted or blocking facts have empty references. Do not duplicate vehicle or side assessments in materialRestrictions; those already have their own canonical decisions. A reference must genuinely express the described fact: Power is not Power Folding, and a displacement unit does not represent a different engine configuration. Before returning, check each reference and ensure every material fact has an accurate unit in the designated field.',
+      'Follow segmentContract exactly. Year, Make and Model contain only vehicle identity; Part is one canonical product name; Side only canonical side; literals exactly their labels. Put configuration qualifiers only in their configured detail field or materialDetailDestination. Keep contentUnits atomic: no evidence prose, stacked qualifiers, or repeated make/model. Use one verified primary MPN without labels unless configured. Mentally render the configured order: every fact once, required facts present, useful optionals only, and at most 80 characters. materialRestrictions and explicitQualifierDecisions audit these same units and never add title wording.',
+      'Return productDecision as the canonical selected product wording: resolved, part, evidenceIds, reason. For General structures, part must contain the complete specific product name and any essential identity wording, and must agree with the Part segment. Vehicle model text cannot substitute for a product name. If the existing title says Air Cleaner, a title consisting only of Engine ID and displacement is not an air cleaner title. A broad category cannot change a specific component into an assembly. Prefix Rule wording and configured literals remain authoritative. Compact alternatives must preserve all INCLUDED material titleRepresentation phrases; when a mixed optional segment is removable, runtime retains its material phrases. Never mark a material phrase included if it is absent from both the full and compact segment wording. If stronger evidence resolves an inaccurate old term, correct it and complete rather than treating a resolved conflict as a blocker. Preserve exact year scope on cutoffs and exclusions.'
+    );
+    userPayload.titlePolicy.instructions.push(
+      'Use one concise titleRepresentation for each material fact and reuse that exact representation across explicitQualifierDecisions, materialRestrictions, and titleSegments. Do not append a second wording of the same build-date, side, engine, or option qualifier. Where compactValue is supplied, keep each material titleRepresentation intact within both alternatives; shorten surrounding redundant wording. A citation must reflect the supplied row text: never claim a cited row names a different model or year. If a source category is broader than the specific product in the existing title, preserve the specific product unless stronger direct evidence contradicts it.'
+    );
+    userPayload.titlePolicy.instructions.push(
+      'For each nonempty field segment return contentUnits in rendering order, each with text, shortText, removalClass, required, retentionPriority, presentInSourceTitle, and evidenceIds. Their text joined by single spaces must equal value exactly. Each unit must be a complete independently removable phrase, never individual words, partial parentheses, a partial code, date, or negation. Mark product identity, material fitment, material source-title qualifiers that must be preserved, required codes/dates, negative options, and configured must-preserve content required=true. Verification or source-title presence alone never makes a unit required. Nonmaterial enrichment is required=false. removalClass is material, synonym, duplicate, filler, mpn, or descriptor. Follow the applicable configured System Rule removal order; retentionPriority orders units within that class. Runtime removes one optional unit, counts the complete title including SKU, and stops immediately at 80 or fewer. shortText is empty unless a shorter evidence-supported equivalent preserves the entire fact, including exclusions and date/year scope. Required means the fact is mandatory, not that verbose explanatory wording is mandatory. Do not combine an optional color or synonym with a mandatory date in a single unit. Required/literal identity must remain accurate after any optional unit is removed. Literal and omitted segments may return []. Do not rely on runtime adding missing qualifier prose: include every necessary fact in the selected units before returning.',
+      'Before finalDisposition, reconcile every applicable qualifier with the actual selected title units. SAFE_TO_OMIT means omission does not change buyer selection; never pair it with CHANGES_SELECTION. An applicable compatibility restriction must be represented or declared BLOCKING. NOT_APPLICABLE requires the restriction to be outside the advertised application. A description is not a substitute for a necessary title qualifier. Keep make/model fields limited to the selected vehicle identity; place displacement and other configuration facts in their configured segments. Preserve supported advertised source-title scope rather than silently substituting a donor year. Return concise notes about the final decision only, without repeating source data or claiming omitted optional facts remain in the final title.',
+      'Apply optionalSelection only after required identity and material fitment. Verified does not make a fact required: REQUIRED means omission could misidentify the product, compatibility, side, or selectable configuration. Evaluate candidates against supplied evidence and UI hierarchy. Rank a useful uncontradicted source-title optional according to its configured lower authority; useful verified candidates from other supplied sources remain eligible and may outrank it when their authority or buyer impact is greater. Set presentInSourceTitle=true only when represented there. Select only useful, nonredundant facts that fit; omit fluff and never fill space merely because it exists. Do not repeat runtime Year, Make, Model, Side, Part, or aliases in an optional unit. Repeat a year only when it scopes a material qualifier in that same atomic unit; a year already contained by the main range is otherwise redundant. Unsupported, conflicting, irrelevant or unselected optionals use OPTIONAL_OMITTED and do not create review. UI restrictions remain authoritative. A selectable distinction such as manual/automatic or folding/non-folding is material when evidence establishes it; never call it optional merely to fit.',
+      'Split combined features into smallest meaningful facts. Do not mark entire feature bundle required. Classify each independently: Navigation/RA4/8.4 Touchscreen/Uconnect/Bluetooth. Verified: eligible, not mandatory. Required only when omission could misidentify product or materially change compatibility; else optional. Optional omitted must not cause Needs Review. A required=false unit uses a nonmaterial removalClass, never material.',
+      'Use titlePlanning as the controlling flow; there is no fixed maximum number of optional facts. Reserve configured identity, literals, Prefix Rule wording, canonical side, separators and final SKU, then produce the minimal sufficient required title. Verified does not make a fact required; REQUIRED means omission could misidentify the product or buyer-selectable compatibility. After required content fits, rank useful verified optionals and add them one at a time, recounting the complete rendered title after each; stop before the next exceeds 80. Rank an uncontradicted source-title optional using configured source priority, while useful candidates from stronger supplied sources remain eligible and may rank higher by authority or buyer impact. Optionals must be nonredundant and useful; optional MPN never displaces material fitment. Repeat a year only when it scopes a material qualifier in the same atomic unit. Do not select an optional fact merely because it is available. Runtime assembles configured order and SKU once. Needs Review is only for genuine unresolved material conflict or required content that cannot truthfully fit. Runtime removal is a defensive fallback, not normal title planning.',
+      'One trusted supplied source is sufficient when uncontradicted. Produce the minimal sufficient title and return every required editable segment. Optional MPN must never displace a fitment qualifier; always remove optional MPN before material qualifiers. Check the literal JavaScript-style character count. OPTIONAL_SELECTED may use removable=true only when omission is nonmaterial and safe. Runtime assembles segments in configured order and appends the verified SKU once.',
+      'Treat ordinary source-title facts as supplied lower-authority evidence when uncontradicted. Their presence alone does not make them useful, material, or required, and they cannot authorize an MPN or evidence-controlled restricted claim. One trusted supplied source is sufficient when uncontradicted. Assemble the exact segment values plus SKU internally and verify the literal JavaScript-style character count. Return every required editable segment. Runtime assembles segments in configured order and appends the verified SKU once. OPTIONAL_SELECTED may use removable=true only when omission is nonmaterial and safe; OPTIONAL_OMITTED has an empty value.',
+      'Allocate space to supported vehicle identity, product identity, and material qualifiers first. Stop adding optional facts before the title exceeds 80 characters.',
+      'Across all title segments, never duplicate the same fact or a declared semantic alias.',
+      'Choose one concise product identity, not a catalog of synonyms. A required fact does not make every synonym or explanatory word required. Do not repeat side inside Part when Side represents it. Never repeat an engine option/code in VIN Identifier: an option code is not a VIN position. Optional enrichment must improve identification and fit after configured terminology expansions. Supply shorter equivalent wording without erasing exclusions or replacing Power Folding with generic Power.',
+      'Restricted claims require direct supplied evidence or a configured equivalent. Warranty does not establish Tested, completeness, rebuilding, or remanufacture. Existing title alone cannot corroborate these claims. Omit an unsupported optional claim rather than invent authorization. Notes must describe the actual action: never say rewritten for an unchanged title or say a fact was removed when it remains.',
+      'Always return nonempty generatedDescription and shortDescription for REWRITE, RETAIN_EXISTING, and NEEDS_REVIEW, unless a supplied manual override explicitly bypasses generation. Required JSON keys with empty strings do not satisfy the output contract. Describe only the supplied supported product and fitment; never use a missing description as a reason for human title review.'
+    );
+  }
+
+  if (!bypass) {
+    userPayload.titlePolicy.instructions = userPayload.titlePolicy.instructions.map(instruction => instruction
+      .replace('Their text joined by single spaces must equal value exactly.', 'Their text joined by single spaces is the sole segment rendering.')
+      .replace('Return every required segment with selection', 'Return every required editable segment with selection')
+      .replace('titleSegments define the title.', 'Editable titleSegments and runtime-owned canonical identity define the title.')
+      .replace('For each nonempty field segment return contentUnits', 'For each nonempty editable field segment return contentUnits')
+      .replace('Literal and omitted segments may return [].', 'Omitted editable segments return []; do not return runtime-owned literal slots.')
+      .replace('titleSegments must accurately map the retained buyer-facing wording.', 'Editable titleSegments must accurately map their retained wording; runtime maps canonical identity and literal slots.')
+      .replace('Return fitmentRowAssessments for cited rows and inspect explicit phrases, but missing duplicate audit metadata alone is not a buyer-facing blocker.', 'Inspect every cited row and its explicit phrases; do not return independent row-coverage judgments.')
+      .replace('merely listing it in fitmentRowAssessments is not a decision', 'merely listing it in the evidence checklist is not a decision')
+      .replace('Keep ruleSelfAudit honest and consistent with the assembled title.', 'Check finalDisposition against the actual assembled selected facts before returning.')
+      .replace('A verified useful existing-title detail should be retained in its applicable segment when space permits.', 'Prioritize a useful ordinary source-title optional detail when it is uncontradicted under configured source priority and the complete rendered title remains within 80 characters; its presence does not authorize an MPN or evidence-controlled restricted claim.')
+      .replace('exact existing editable segmentKey and zero-based unitIndex', 'exact configured segmentKey and zero-based unitIndex (runtime-owned identity/literal slots have index 0)')
+      .replace('If it cannot fit, narrow the advertised scope to a supported application when doing so preserves the existing advertised scope.', 'Do not narrow verified advertised coverage merely to meet length; shorten optional wording first.')
+      .replace(/compactValue/g, 'legacy compact wording'));
+    const supersededPlanningInstructions = [
+      /^Step 8: Build the minimal sufficient title /,
+      /^Step 9: Optimize incrementally /,
+      /^Budget the actual runtime rendering /,
+      /^Apply optionalSelection only after required identity and material fitment\./,
+      /^Use one concise titleRepresentation for each material fact /,
+      /^Choose one concise product identity, not a catalog of synonyms\./
+    ];
+    userPayload.titlePolicy.instructions = userPayload.titlePolicy.instructions.filter(instruction =>
+      !supersededPlanningInstructions.some(pattern => pattern.test(instruction)));
+
+    userPayload.titlePolicy.instructions = userPayload.titlePolicy.instructions.filter(instruction =>
+      !/titleSegments|contentUnits|calculatedTitle|runtime assembles|titleUnitRefs|titleRepresentation/i.test(instruction));
+    userPayload.titlePolicy.instructions.push(
+      'Return exactly three complete natural title candidates named PREFERRED, COMPACT, and MINIMUM_SAFE. These are finished buyer-facing eBay titles, not fragments or segments for code to concatenate.',
+      'Follow selectedTitleStructure as a strong ordering requirement while writing each complete candidate. Include every required concept and every material qualifier, but use natural concise wording and never repeat the same fact.',
+      'Use one canonical product identity. Never stack aliases such as Roof Console and Overhead Console, Radio and Radio Stereo Receiver, or ECM and Engine Control Module in the same title.',
+      'Use one concise representation for side, placement, engine, transmission, fitment, and product identity. Do not repeat Driver Left LH, Passenger Right RH, Assembly, Module, or other equivalent wording unless distinct supplied evidence proves separate meanings.',
+      'First create a truthful required core containing the selected vehicle identity, one canonical product identity, every buyer-critical fitment or configuration qualifier, and the final SKU. Classify those facts REQUIRED. Classify a verified useful fact OPTIONAL only when removing it cannot change product identity, fitment, side, placement, configuration, year coverage, or buyer selection. Use NOT_APPLICABLE only outside the selected advertised application and BLOCKING only for a genuine unresolved material conflict.',
+      'Use the identical REQUIRED fact set and identical includedMaterialQualifierIds set in PREFERRED, COMPACT, and MINIMUM_SAFE. Never compact, abbreviate away, or reclassify a REQUIRED fact between candidates. Only includedOptionalFactIds may decrease across candidate levels.',
+      'Keep core identity separate from material qualifiers. Year or year range, Make, Model, Product Identity, and SKU belong only to selectedApplication and the finished title; do not repeat those same concepts as materialQualifiers. A material qualifier is only a separate buyer-selection restriction such as side, placement, engine or transmission variant, body style, trim, configuration exclusion, build date, VIN split, or verified technology distinction.',
+      'For every REQUIRED materialQualifiers item, each candidate must return exactly one requiredMaterialRepresentations entry with that qualifier ID and the exact candidate-specific wording visibly used in that title. The semantic required ID set must remain identical across PREFERRED, COMPACT, and MINIMUM_SAFE, but wording may become shorter through an unambiguous equivalent such as Without Automatic Temperature Control, Without Auto Temp Control, and w/o Auto Temp Ctrl. Candidate-specific shortening must preserve polarity, numbers, dates, side, and configuration meaning.',
+      'Each materialQualifiers item must represent one atomic buyer-selection fact. Split every compound qualifier into separate materialQualifiers before drafting: side, placement, engine, transmission, technology, inclusion or exclusion, build date, and each VIN limit receive independent IDs when they express independent facts. Never hide several facts behind one qualifier ID or one broad label such as VIN Limits. Each REQUIRED atomic fact needs its own visible requiredMaterialRepresentations entry in every candidate.',
+      'Use one expression per semantic concept. Do not stack aliases or repeat the same concept in different forms, such as ECU Engine Control Module ECM, Body Control Module BCM plus a second BCM qualifier, 4x4 plus 4WD, Wiper Arm plus Wiper Arms, or Driver Left LH plus Left Hand when Left Hand merely repeats side rather than a distinct dash location.',
+      'Use exactly one product-identity expression in each title. Do not combine an acronym with its expanded form: use ECU or Engine Control Module, BCM or Body Control Module, and ECM or Engine Control Module, never both. Do not repeat side aliases: choose one concise supported buyer-facing form such as Driver Left, Passenger Right, LH, or RH; preserve a separate placement such as Left Dash only when it conveys a genuinely different location fact.',
+      'Scope every qualifier to the selected advertised application. Separate fitment clauses are alternative applications or variants unless evidence explicitly selects or combines them. A restriction belonging only to an excluded or alternative application is NOT_APPLICABLE and must not be accumulated into the selected title. Never create one generic application and then require mutually scoped V70, XC70, trim, body-style, or year-specific restrictions from separate alternatives in the same title.',
+      'Use one concise buyer-facing product identity in each candidate. Prefer BCM, ECM, ECU, PCM, or another supplied recognized acronym by itself in COMPACT and MINIMUM_SAFE when it unambiguously carries the same product identity; use BCM, not Body Control Module BCM, and ECU, not ECU Engine Control Module. Do not add promotional pairs such as OEM Genuine, and do not repeat AC with Climate when both express the same product concept.',
+      'When PREFERRED exceeds 80 characters, COMPACT must be genuinely shorter, and MINIMUM_SAFE must be no longer than COMPACT. Shorten product wording and required representations through unambiguous equivalents before declaring a length blocker. Do not return three identical over-limit candidates. A length blocker is valid only after MINIMUM_SAFE uses the shortest truthful product identity and candidate-specific required representations while preserving every required semantic fact.',
+      'Rank verified optional facts by buyer value. PREFERRED may include useful optionals that fit; COMPACT removes lower-value optionals; MINIMUM_SAFE contains only the shortest truthful required core. Optional facts may decrease across levels but material facts may not.',
+      'Every candidate must be 80 characters or fewer including spaces and the final SKU. Count each complete title before returning it. Never solve length by dropping a material qualifier or changing the advertised application.',
+      'The runtime-calculated character count is authoritative. If your own count is uncertain, still return the shortest truthful required core; never create a length blocker for a candidate whose actual complete title is 80 characters or fewer.',
+      'Every candidate must contain the verified SKU exactly once at the end. Use the configured #SKU form when supplied by the title budget. Do not rely on runtime to repair placement.',
+      'Reference only supplied IDs: selectedApplicationId identifies selectedApplication; includedMaterialQualifierIds identifies included materialQualifiers; includedOptionalFactIds identifies optionalFacts used; restrictedTermDecisionIds identifies restricted terms actually used by that candidate.',
+      'Return NEEDS_REVIEW only for a genuine unresolved material conflict, unavailable verified SKU, unsatisfied hard configured rule, or when even MINIMUM_SAFE cannot express the truthful required core within 80 characters. Candidate fallback and optional omission are not review reasons.',
+      'For RETAIN_EXISTING, return the compliant existing title as all three candidates and explain the retention concisely. Still return generatedDescription and shortDescription.'
+      ,'One trusted supplied source is sufficient for an ordinary optional fact when it is relevant, coherent, and no stronger source contradicts it; source-title evidence still follows configured source priority.'
+      ,'Restricted claims require direct supplied evidence. Every factual description claim must agree with selected evidence and the selected title; do not assert an unverified title detail in a description.'
+      ,'Do not invent included components, exclusions, warranty, condition, testing, accessories, or installation claims. Condition words Used, New, Rebuilt, and Remanufactured require explicit supplied evidence. Easy installation, included components, and warranty claims require explicit supplied evidence.'
+      ,'Build a minimal sufficient title. Verification alone is not a reason to include an optional fact. Add optional facts one at a time and recount the complete candidate; stop adding before 80 characters. Search across all title content for duplicate concepts.'
+      ,'Keep each fact in its proper semantic role. Do not add side or placement to an unrelated product merely because that evidence exists elsewhere in the listing. Never produce alias stacks or duplicates such as ECU Engine Control Module, Wiper Arm Wiper Arms, Rear Drive Shaft rear, or Driver Left LH when the configured canonical side already expresses the same side once.'
+      ,'Preserve the selected advertised make, model, and supported year scope across all candidates. Do not narrow, widen, or substitute another product identity in COMPACT or MINIMUM_SAFE. A shorter candidate is not valid when it loses a REQUIRED fact.'
+      ,'canonicalListingContext.vehicle.preferredYearScope is binding when non-null. Use it exactly in selectedApplication.yearRange and every candidate; never narrow it to one supported year, widen it, or choose another allowed scope. When preferredYearScope is null, select only from allowedYearScopes and explain the evidence-based choice.'
+      ,'Do not claim a qualifier is shared unless every selected application supports it. For the selected year or year range, a shared fact must be supported by every covered application; for a single year compare only applications covering that year. Never concatenate variant-specific phrases.'
+      ,'Return one materialQualifiers decision for every distinct qualifier in the selected advertised scope. The selected application evidence forms the authoritative selected-application set; choose one variant only when stronger supplied item-specific evidence selects it.'
+      ,'An optional MPN never displaces a material fitment qualifier. Include a shared material qualifier with concise supported wording in all candidates or mark it BLOCKING when it cannot be represented truthfully.'
+      ,'Audit the existing title before drafting against every applicable UI rule, selectedTitleStructure, the 80-character maximum, and SKU. Retain a compliant title byte-for-byte and do not rewrite it for cosmetic variation; otherwise use REWRITE.'
+      ,'Inspect every original clause in titleFitmentCandidates.sourceRows. Qualifiers inside one clause belong together; separate clauses are alternative variants and are not automatically cumulative. finalDisposition is the single semantic status.'
+      ,'Do not justify an omission with general automotive or product knowledge. Absence of a qualifier from a row is unknown. If available evidence cannot establish that omission is safe for buyer selection, include it truthfully when possible; otherwise return Needs Review.'
+      ,'Evaluate Category Rule details independently and use only verified details. Unsupported category details are optional and their omission alone is not Needs Review.'
+      ,'For AI Evidence Check terms, no separate human approval is required. Return restrictedTermDecisions only for terms actually used by a candidate, with evidenceVerified=true and supplied evidence IDs. Remove an unsupported optional restricted claim through REWRITE, never RETAIN_EXISTING, without blocking when removal does not change buyer selection.'
+    );
+  }
+
+  if (!bypass) userPayload.titlePolicy.instructions = productionSingleTitleWorkflowV3();
+  userPayload.titleCandidateContractVersion = 3;
+  userPayload.outputContract = {
+    contractVersion: 3,
+    singleFinalTitle: true,
+    runtimeChecksObjectiveMechanicsOnly: true,
+    runtimeDoesNotRewriteTitleWording: true,
+    descriptionsRemainRequired: true
+  };
 
   const systemMessage = [
     'You are the authoritative config-driven Phase 7.4 title/description assistant.',
     'Return valid JSON only using the required output contract.',
     bypass
       ? 'Manual override is active: preserve title authority and do not create a replacement title.'
-    : 'Assess the existing title against supplied evidence and all applicable rules first; retain it exactly when compliant, otherwise create a safe corrected title through titleSegments only. The runtime assembles the final title; do not output a separate generatedTitle.',
+    : 'Assess the existing title against supplied evidence and applicable rules first; retain it exactly when compliant, otherwise return one evidence-backed final title. Runtime checks objective mechanics and does not reinterpret title semantics.',
+    'Applicable UI configuration takes precedence over optional enrichment preferences and source-title retention preferences. Apply every enabled supplied rule whose category, prefix, condition, and listing scope match this listing, including global System Rules, selected Title Structure, Prefix Rules, Category Rules, Terminology Rules, Synonyms, Restricted Terms, source priorities, and flag reasons according to their configured behavior. Do not apply disabled, unmatched, or unrelated rules or extrapolate an engine-specific rule to a non-engine listing. A preferred source-title detail cannot override an applicable configured replacement, prohibition, evidence requirement, or required segment. A rule establishes instructions, not unsupported listing facts.',
+    'Apply each applicable context-verified Terminology Rule directly while drafting finalTitle. VERIFIED requires supplied evidence satisfying conditionConfig.criterion and uses whenVerified; otherwise use the configured fallback without inventing the verified condition. Source-term presence alone does not verify the criterion.',
     'System Rules in the payload are mandatory.',
     'Apply evidencePolicy consistently when selecting facts, composing the title, and deciding review status.',
     '80 characters is the hard maximum; 65 characters is a target only, not a minimum.',
@@ -623,13 +897,15 @@ function buildTitleOptimizationRuntimePrompt({ runtimeSnapshot = {}, listingReso
   ].join(' ');
 
   return {
-    contractVersion: 1,
+    contractVersion: 3,
     runtimeMode: 'authoritative',
     kind: bypass ? 'title-generation-bypass' : 'prompt',
     systemMessage,
     userPayload,
     metadata: {
+      titleCandidateContractVersion: 3,
       configurationVersion: runtimeSnapshot?.metadata?.configurationVersion || null,
+      configurationDigest: runtimeSnapshot?.metadata?.configurationDigest || null,
       selectedStructureId: selected?.id || null,
       applicableRuleCounts: {
         terminologyRules: terms.length,
@@ -658,5 +934,6 @@ function buildTitleOptimizationRuntimePrompt({ runtimeSnapshot = {}, listingReso
 module.exports = {
   OUTPUT_KEYS,
   PROMPT_SECTION_ORDER,
+  extractExplicitTitleQualifiers,
   buildTitleOptimizationRuntimePrompt
 };

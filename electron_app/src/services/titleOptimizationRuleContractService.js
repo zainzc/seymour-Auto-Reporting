@@ -1,3 +1,6 @@
+const { represents } = require('./titleOptimizationRepresentationService');
+const { applyConfiguredTerminology, resolveTerminologyRenderingRules } = require('./titleOptimizationTitleAssemblyService');
+
 function normalizeText(value) {
   return value == null ? '' : String(value).replace(/\s+/g, ' ').trim();
 }
@@ -17,10 +20,39 @@ function containsTerm(title, term) {
   return Boolean(escaped && new RegExp(`(?:^|[^a-z0-9])${escaped}(?:$|[^a-z0-9])`, 'i').test(normalizeText(title)));
 }
 
+function termUsedOutsideLongerMatches(title, term, longerTerms = []) {
+  let remainder = normalizeText(title);
+  for (const longerTerm of longerTerms) {
+    const escaped = normalizeText(longerTerm).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    if (escaped) remainder = remainder.replace(new RegExp(`(?:^|[^a-z0-9])${escaped}(?=$|[^a-z0-9])`, 'gi'), ' ');
+  }
+  return containsTerm(remainder, term);
+}
+
+function approvedEquivalentTerms(term, ruleResolution = {}) {
+  const key = normalizedKey(term);
+  const terms = new Set([normalizeText(term)]);
+  for (const rule of ruleResolution?.terminologyRules || []) {
+    const pair = [normalizeText(rule?.sourceTerm), normalizeText(rule?.replacementTerm)].filter(Boolean);
+    if (pair.some(value => normalizedKey(value) === key)) pair.forEach(value => terms.add(value));
+  }
+  for (const rule of ruleResolution?.synonyms || ruleResolution?.synonymRules || []) {
+    const group = [normalizeText(rule?.primaryTerm), ...(rule?.synonyms || []).map(normalizeText)].filter(Boolean);
+    if (group.some(value => normalizedKey(value) === key)) group.forEach(value => terms.add(value));
+  }
+  return [...terms];
+}
+
+function evidenceSupportsConfiguredTerm(evidence, term, ruleResolution = {}) {
+  return approvedEquivalentTerms(term, ruleResolution).some(value => containsTerm(evidence, value));
+}
+
 function suppliedEvidenceIds(promptArtifact = {}) {
   const listing = promptArtifact?.userPayload?.resolvedListing || {};
   const evidenceSources = listing.categoryPriorityEvidenceSources || [];
   const all = new Set(evidenceSources.map(item => normalizeText(item?.id)).filter(Boolean));
+  const byId = new Map(evidenceSources.map(item => [normalizeText(item?.id), normalizeText(item?.evidence)]));
+  const sourceById = new Map(evidenceSources.map(item => [normalizeText(item?.id), normalizeText(item?.source)]));
   const fitment = new Set();
   for (const row of listing.titleFitmentCandidates?.eligibleCandidates || []) {
     const id = normalizeText(row?.id);
@@ -40,10 +72,12 @@ function suppliedEvidenceIds(promptArtifact = {}) {
     const id = normalizeText(item?.id);
     if (id) all.add(id);
   }
-  return { all, fitment };
+  return { all, fitment, byId, sourceById };
 }
 
 function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleResolution = {}, promptArtifact = {}, candidateTitle = '' } = {}) {
+  ruleResolution = { ...ruleResolution, terminologyRules: resolveTerminologyRenderingRules(
+    ruleResolution.terminologyRules || [], aiResult.terminologyDecisions || []) };
   const checks = [];
   const violations = [];
   const fail = (checkId, message, relatedConfigIds = []) => {
@@ -60,13 +94,25 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
   if (!contractSupplied) return { passed: violations.length === 0, checks, violations, skipped: true };
 
   const evidenceIds = suppliedEvidenceIds(promptArtifact);
+  const isExistingTitleOnlyEvidence = id => {
+    const source = normalizedKey(evidenceIds.sourceById.get(normalizeText(id)));
+    const evidence = normalizedKey(evidenceIds.byId.get(normalizeText(id)));
+    return source === 'current ebay title' ||
+      (evidence && existingTitle && evidence === normalizedKey(existingTitle));
+  };
   const decisions = new Map((aiResult.restrictedTermDecisions || [])
     .map(item => [normalizedKey(item?.term), item]));
 
-  for (const rule of ruleResolution?.restrictedTerms?.rules || []) {
+  const restrictedRules = ruleResolution?.restrictedTerms?.rules || [];
+  const matchedRestrictedTerms = restrictedRules.map(rule => normalizeText(rule?.term))
+    .filter(term => term && containsTerm(candidateTitle, term));
+  for (const rule of restrictedRules) {
     const term = normalizeText(rule?.term);
     if (!term) continue;
-    const used = containsTerm(candidateTitle, term);
+    const longerMatchedTerms = matchedRestrictedTerms.filter(other =>
+      other.length > term.length && normalizedKey(other).includes(normalizedKey(term)));
+    const used = containsTerm(candidateTitle, term) &&
+      termUsedOutsideLongerMatches(candidateTitle, term, longerMatchedTerms);
     const decision = decisions.get(normalizedKey(term));
     if (rule.ruleType === 'must-preserve' && containsTerm(existingTitle, term) && !used &&
         completedDisposition(aiResult)) {
@@ -81,14 +127,40 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
       continue;
     }
     if (rule.ruleType === 'requires-authorization') {
-      const source = normalizeText(decision?.source);
-      const evidence = normalizeText(decision?.evidence);
-      const evidenceVerified = decision?.evidenceVerified === true || decision?.authorized === true;
+      const supportingSegment = (aiResult.titleSegments || []).find(segment =>
+        segment?.evidenceVerified === true && containsTerm(normalizeText(segment?.value), term) &&
+        (segment?.evidenceIds || []).some(id => {
+          const suppliedEvidence = evidenceIds.byId.get(normalizeText(id));
+          return suppliedEvidence && !isExistingTitleOnlyEvidence(id) &&
+            evidenceSupportsConfiguredTerm(suppliedEvidence, term, ruleResolution);
+        }));
+      const segmentSource = supportingSegment?.evidenceIds?.find(id => {
+        const suppliedEvidence = evidenceIds.byId.get(normalizeText(id));
+        return suppliedEvidence && !isExistingTitleOnlyEvidence(id) &&
+          evidenceSupportsConfiguredTerm(suppliedEvidence, term, ruleResolution);
+      });
+      const source = normalizeText(decision?.source || segmentSource);
+      const evidence = normalizeText(decision?.evidence || evidenceIds.byId.get(source));
+      const evidenceVerified = decision?.evidenceVerified === true || decision?.authorized === true || Boolean(segmentSource);
       if (source && !evidenceIds.all.has(source)) {
         fail('restricted-term-authorization', `AI Evidence Check cited an unknown evidence ID for ${term}.`, [rule.id].filter(Boolean));
         continue;
       }
+      if (source && isExistingTitleOnlyEvidence(source)) {
+        fail('restricted-term-authorization', `AI Evidence Check cannot authorize ${term} from the existing title alone.`, [rule.id].filter(Boolean));
+        continue;
+      }
+      if (source && !evidenceSupportsConfiguredTerm(evidenceIds.byId.get(source), term, ruleResolution)) {
+        fail('restricted-term-authorization',
+          `AI Evidence Check source does not support ${term} or an approved configured equivalent.`,
+          [rule.id].filter(Boolean));
+        continue;
+      }
       if (decision?.used !== true || !evidenceVerified || !source || !evidence) {
+        if (segmentSource && evidenceVerified && source && evidence) {
+          pass('restricted-term-segment-evidence', `Restricted Term ${term} is supported by its verified title segment evidence.`);
+          continue;
+        }
         fail('restricted-term-authorization', `AI Evidence Check could not verify ${term} from a cited supplied listing source.`, [rule.id].filter(Boolean));
         continue;
       }
@@ -99,7 +171,34 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
     pass('restricted-term-decision', `Restricted Term ${term} decision is consistent with the title.`);
   }
 
-  for (const restriction of aiResult.materialRestrictions || []) {
+  const scopedClaimContract = Array.isArray(aiResult.claimDecisions) && aiResult.claimDecisions.length > 0;
+  for (const [qualifierId, decision] of Object.entries(scopedClaimContract ? {} : (aiResult.explicitQualifierDecisions || {}))) {
+    if (normalizeText(decision?.disposition).toUpperCase() !== 'INCLUDED') continue;
+    const safelyRemovedOptionalReference = decision.projectionRequired === false && decision.titleUnitRefs?.length &&
+      decision.titleUnitRefs.every(ref => {
+        const unit = (aiResult.titleSegments || []).find(item => item.key === ref.segmentKey)?.contentUnits?.[ref.unitIndex];
+        return unit && !normalizeText(unit.text) && unit.required === false;
+      });
+    if (safelyRemovedOptionalReference) {
+      pass('optional-qualifier-removed', `Optional qualifier ${qualifierId} was removed by the configured length policy.`);
+      continue;
+    }
+    const representation = applyConfiguredTerminology(normalizeText(decision?.titleRepresentation),
+      resolveTerminologyRenderingRules(ruleResolution.terminologyRules || [], aiResult.terminologyDecisions || []));
+    const selectedEquivalent = (aiResult.titleStructureAssembly?.compactedSegments || []).some(item =>
+      item.equivalenceAuthority === 'ai' && item.literalInvariantsPreserved === true &&
+      (!(decision.titleSegmentKeys || []).length || decision.titleSegmentKeys.includes(item.key)) &&
+      represents(item.previousValue, representation) && represents(candidateTitle, item.value));
+    if (!representation || !(aiResult.titleSegments || []).some(segment =>
+      represents(segment.value, representation)) && !containsTerm(candidateTitle, representation) && !selectedEquivalent) {
+      fail('included-qualifier-missing',
+        `Included qualifier ${qualifierId}${representation ? ` (${representation})` : ''} is absent from the assembled title.`);
+    } else {
+      pass('included-qualifier-present', `Included qualifier ${qualifierId} is present in the assembled title.`);
+    }
+  }
+
+  for (const restriction of scopedClaimContract ? [] : (aiResult.materialRestrictions || [])) {
     const rowIds = Array.isArray(restriction?.evidenceIds)
       ? restriction.evidenceIds.map(normalizeText).filter(Boolean)
       : (restriction?.sourceRowIds || []).map(normalizeText).filter(Boolean);
@@ -149,6 +248,8 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
     warn('title-segments-missing', 'Completed output is missing the optional title segment decisions.');
   }
   if (segments.length) {
+    const configuredSegmentByKey = new Map((ruleResolution?.titleStructure?.selected?.segments || [])
+      .map(segment => [normalizeText(segment?.key), segment]));
     for (const segment of segments) {
       const ids = Array.isArray(segment?.evidenceIds) ? segment.evidenceIds.map(normalizeText).filter(Boolean) : [];
       const invalidIds = ids.filter(id => !evidenceIds.all.has(id));
@@ -156,7 +257,15 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
         fail('title-segment-evidence', `Title segment ${normalizeText(segment?.key)} cites unknown evidence: ${invalidIds.join(', ')}.`);
       }
       if (segment?.selection === 'REQUIRED' && !normalizeText(segment?.value)) {
-        fail('required-title-segment', `Required title segment ${normalizeText(segment?.key)} is empty.`);
+        const configuredSegment = configuredSegmentByKey.get(normalizeText(segment?.key));
+        const configuredLiteral = configuredSegment?.kind === 'literal'
+          ? normalizeText(configuredSegment?.label) : '';
+        if (configuredLiteral && containsTerm(candidateTitle, configuredLiteral)) {
+          pass('configured-literal-present',
+            `Configured literal ${configuredLiteral} is present in the final title.`);
+        } else {
+          fail('required-title-segment', `Required title segment ${normalizeText(segment?.key)} is empty.`);
+        }
       }
       if (segment?.selection === 'REQUIRED' && segment?.removable === true) {
         fail('required-title-segment-removable', `Required title segment ${normalizeText(segment?.key)} cannot be removable.`);
@@ -196,10 +305,6 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
     : normalizeText(candidateTitle);
   if (calculatedTitle && calculatedTitle !== calculatedComparisonTitle) {
     warn('calculated-title-mismatch', 'AI calculatedTitle does not match the title assembled by runtime; runtime assembly remains authoritative.');
-  }
-  if (calculatedTitle && Number.isInteger(aiResult.calculatedCharacterCount) &&
-      aiResult.calculatedCharacterCount !== calculatedTitle.length) {
-    warn('calculated-character-count', `AI calculatedCharacterCount ${aiResult.calculatedCharacterCount} does not match ${calculatedTitle.length}; runtime character counting remains authoritative.`);
   }
 
   const configuredCategoryDetails = (ruleResolution?.categoryRules || [])
@@ -254,12 +359,9 @@ function validateTitleRuleContract({ aiResult = {}, sourceResolution = {}, ruleR
       warn('source-conflict-self-audit', 'AI returned Completed while its self-audit reports a source conflict; finalDisposition remains authoritative.');
     }
     if (audit.unsupportedClaim === true) {
-      if (aiResult?.titleStructureAssembly?.convertedFromRetain === true) {
-        fail('unsupported-reconstructed-retain',
-          'Runtime reconstructed a retained title while the AI reported an unsupported claim.');
-      } else {
-        warn('unsupported-claim-self-audit', 'AI returned Completed while its self-audit reports an unsupported claim; finalDisposition remains authoritative.');
-      }
+      warn('unsupported-claim-self-audit', aiResult?.titleStructureAssembly?.convertedFromRetain === true
+        ? 'Runtime reconstructed the title; the stale AI unsupported-claim self-audit is diagnostic only.'
+        : 'AI returned Completed while its self-audit reports an unsupported claim; finalDisposition remains authoritative.');
     }
   }
 

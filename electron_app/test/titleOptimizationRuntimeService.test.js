@@ -1,5 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
 
 const { runTitleOptimizationRuntime: runRuntime } = require('../src/services/titleOptimizationRuntimeService');
 const { decideAiTitle } = require('../src/services/titleOptimizationAiDecisionService');
@@ -7,6 +8,14 @@ const { decideAiTitle } = require('../src/services/titleOptimizationAiDecisionSe
 const runTitleOptimizationRuntime = input => runRuntime({
   ...input,
   options: { enableAiFollowupCalls: true, enforceLengthValidation: true, ...input?.options }
+});
+
+test('production runtime cannot enable semantic follow-up or independent-review calls', () => {
+  const source = fs.readFileSync(require.resolve('../src/services/titleOptimizationRuntimeService'), 'utf8');
+  assert.match(source, /const aiFollowupCallsEnabled = false;/);
+  assert.match(source, /const independentAiReviewEnabled = false;/);
+  assert.doesNotMatch(source, /options\.enableAiFollowupCalls|titleOptimizationFitmentReviewService/);
+  assert.match(source, /responseRetryEnabled/);
 });
 
 function aiLedDependencies(aiResult, overrides = {}) {
@@ -25,6 +34,132 @@ function aiLedDependencies(aiResult, overrides = {}) {
     ...overrides
   };
 }
+
+test('a changed title never reports that the existing title was retained', async () => {
+  const result = await runRuntime({ dependencies: aiLedDependencies({
+    generatedTitle: 'Changed product title 12345', generatedDescription: 'Description',
+    finalDisposition: 'COMPLETED', titleAction: 'REWRITE',
+    titleReviewNotes: 'Existing title retained. Tested claim remains authorized.'
+  }) });
+  assert.equal(result.output.reviewStatus, 'Completed');
+  assert.doesNotMatch(result.output.reviewNotes, /Existing title retained|Tested claim remains/);
+});
+
+test('candidate runtime selects compact title when preferred fails the 80 character contract', async () => {
+  const response = {
+    titleCandidateContractVersion: 1, titleAction: 'REWRITE',
+    selectedApplication: { id: 'identity-1', evidenceIds: [] }, materialQualifiers: [], optionalFacts: [],
+    restrictedTermDecisions: [], finalDisposition: 'COMPLETED', blockingIssues: [],
+    titleCandidates: [
+      { level: 'PREFERRED', title: `${'A'.repeat(75)} 12345`, characterCount: 81,
+        selectedApplicationId: 'identity-1', includedMaterialQualifierIds: [], requiredMaterialRepresentations: [],
+        includedOptionalFactIds: [], restrictedTermDecisionIds: [] },
+      { level: 'COMPACT', title: '2014 Buick Lacrosse Window Switch 12345', characterCount: 41,
+        selectedApplicationId: 'identity-1', includedMaterialQualifierIds: [], requiredMaterialRepresentations: [],
+        includedOptionalFactIds: [], restrictedTermDecisionIds: [] },
+      { level: 'MINIMUM_SAFE', title: '2014 Buick Switch 12345', characterCount: 23,
+        selectedApplicationId: 'identity-1', includedMaterialQualifierIds: [], requiredMaterialRepresentations: [],
+        includedOptionalFactIds: [], restrictedTermDecisionIds: [] }
+    ], generatedDescription: 'Description', shortDescription: 'Short', titleReviewNotes: 'Used supported evidence.'
+  };
+  const result = await runRuntime({ dependencies: aiLedDependencies(response, {
+    buildPrompt: () => ({ kind: 'prompt', metadata: { titleCandidateContractVersion: 1 },
+      userPayload: { titleCandidateContractVersion: 1, resolvedListing: {
+        categoryPriorityEvidenceSources: [], titleFitmentCandidates: { eligibleCandidates: [] }
+      } } })
+  }) });
+  assert.equal(result.output.reviewStatus, 'Completed');
+  assert.equal(result.output.title, '2014 Buick Lacrosse Window Switch 12345');
+  assert.equal(result.aiResult.titleCandidateSelection.selectedLevel, 'COMPACT');
+  assert.equal(result.ruleDecision.aiRuleDecisions.titleCandidateContractVersion, 1);
+  assert.equal(result.ruleDecision.aiRuleDecisions.titleCandidateSelection.selectedLevel, 'COMPACT');
+});
+
+test('version 2 runtime selects the higher-value valid title without semantic rewriting', async () => {
+  const response = {
+    titleCandidateContractVersion: 2, titleAction: 'REWRITE',
+    selectedApplication: { id: 'identity-1', yearRange: '2014', evidenceIds: [] },
+    requiredFacts: [], optionalFacts: [
+      { id: 'of-1', detail: 'MPN 9060216', evidenceIds: [], buyerValueRank: 1 }
+    ], restrictedTermDecisions: [], finalDisposition: 'COMPLETED', blockingIssues: [],
+    titleCandidates: [
+      { level: 'BEST', title: '2014 Buick Lacrosse Window Switch 9060216 12345', characterCount: 48,
+        selectedApplicationId: 'identity-1', includedRequiredFactIds: [],
+        includedOptionalFactIds: ['of-1'], restrictedTermDecisionIds: [] },
+      { level: 'SAFE_FALLBACK', title: '2014 Buick Lacrosse Window Switch 12345', characterCount: 41,
+        selectedApplicationId: 'identity-1', includedRequiredFactIds: [],
+        includedOptionalFactIds: [], restrictedTermDecisionIds: [] }
+    ], generatedDescription: 'Description', shortDescription: 'Short', titleReviewNotes: 'Supported.'
+  };
+  const result = await runRuntime({ dependencies: aiLedDependencies(response, {
+    buildPrompt: () => ({ kind: 'prompt', metadata: { titleCandidateContractVersion: 2 },
+      userPayload: { titleCandidateContractVersion: 2, resolvedListing: {
+        categoryPriorityEvidenceSources: [], titleFitmentCandidates: { eligibleCandidates: [] }
+      } } })
+  }) });
+  assert.equal(result.output.reviewStatus, 'Completed');
+  assert.equal(result.output.title, '2014 Buick Lacrosse Window Switch 9060216 12345');
+  assert.equal(result.aiResult.titleCandidateSelection.selectedLevel, 'BEST');
+});
+
+test('version 3 runtime persists one mechanically valid AI title without semantic reinterpretation', async () => {
+  const response = {
+    titleCandidateContractVersion: 3, titleAction: 'REWRITE',
+    selectedApplicationScope: { applicationIds: ['app-2009', 'app-2010'], yearRange: '2009-2010',
+      make: 'Volvo', model: '70 Series', productIdentity: 'Engine Bay Fuse Box',
+      titleText: '2009-2010 Volvo 70 Series Engine Bay Fuse Box', evidenceIds: [] },
+    requiredFacts: [{ id: 'rf-vin', fact: 'VIN-bounded application',
+      titleText: 'Thru VIN 118028', evidenceIds: ['evidence-1'] }],
+    optionalFacts: [], restrictedTermDecisions: [],
+    finalTitle: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Thru VIN 118028 12345',
+    characterCount: 68, finalDisposition: 'COMPLETED', blockingIssues: [],
+    generatedDescription: 'Description', shortDescription: 'Short', titleReviewNotes: 'Supported.'
+  };
+  const result = await runRuntime({ dependencies: aiLedDependencies(response, {
+    buildPrompt: () => ({ kind: 'prompt', metadata: { titleCandidateContractVersion: 3 },
+      userPayload: { titleCandidateContractVersion: 3, resolvedListing: {
+        categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'Thru VIN 118028' }],
+        titleFitmentCandidates: { eligibleCandidates: [] }
+      }, canonicalListingContext: { vehicle: { eligibleApplications: [
+        { id: 'app-2009' }, { id: 'app-2010' }
+      ] } } } })
+  }) });
+  assert.equal(result.output.reviewStatus, 'Completed');
+  assert.equal(result.output.title, response.finalTitle);
+  assert.equal(result.aiResult.titleCandidateSelection.selectedLevel, 'FINAL');
+  assert.deepEqual(result.ruleDecision.aiRuleDecisions.selectedApplicationScope.applicationIds,
+    ['app-2009', 'app-2010']);
+  assert.equal(result.ruleDecision.aiRuleDecisions.finalTitle, response.finalTitle);
+  assert.equal(result.ruleDecision.aiRuleDecisions.requiredFacts[0].titleText, 'Thru VIN 118028');
+  assert.equal(result.ruleDecision.aiRuleDecisions.runtimeCharacterCount, response.finalTitle.length);
+});
+
+test('candidate runtime completes an actually under-80 title despite an incorrect AI length blocker', async () => {
+  const response = {
+    titleCandidateContractVersion: 1, titleAction: 'REWRITE',
+    selectedApplication: { id: 'identity-1', evidenceIds: [] }, materialQualifiers: [], optionalFacts: [],
+    restrictedTermDecisions: [], finalDisposition: 'NEEDS_REVIEW', blockingIssues: [
+      { code: 'LENGTH_LIMIT', detail: 'AI counted 86 characters.', evidenceIds: [] }
+    ],
+    titleCandidates: ['PREFERRED', 'COMPACT', 'MINIMUM_SAFE'].map(level => ({
+      level, title: '2012-2013 Jeep Grand Cherokee Rack & Pinion LHD 4x4 3.6L 12345', characterCount: 86,
+      selectedApplicationId: 'identity-1', includedMaterialQualifierIds: [], includedOptionalFactIds: [],
+      requiredMaterialRepresentations: [],
+      restrictedTermDecisionIds: []
+    })), generatedDescription: 'Description', shortDescription: 'Short',
+    titleReviewReason: 'Cannot preserve essential fitment within 80 characters',
+    titleReviewNotes: 'Candidate exceeds 80 characters.'
+  };
+  const result = await runRuntime({ dependencies: aiLedDependencies(response, {
+    buildPrompt: () => ({ kind: 'prompt', metadata: { titleCandidateContractVersion: 1 },
+      userPayload: { titleCandidateContractVersion: 1, resolvedListing: {
+        categoryPriorityEvidenceSources: [], titleFitmentCandidates: { eligibleCandidates: [] }
+      } } })
+  }) });
+  assert.equal(result.output.reviewStatus, 'Completed');
+  assert.equal(result.output.title,
+    '2012-2013 Jeep Grand Cherokee Rack & Pinion LHD 4x4 3.6L 12345');
+});
 
 test('default runtime uses the first AI review decision without requesting correction or independent review', async () => {
   let calls = 0;
@@ -369,6 +504,84 @@ test('a compliant unchanged AI title is retained with a clear review note', asyn
   assert.ok(result.output.reviewNotes.length <= 240);
 });
 
+test('completed review notes describe a runtime rewrite instead of a stale AI retain decision', async () => {
+  const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({
+    generatedTitle: '2008-2011 Ford Taurus Engine 3.5L 12345',
+    titleReviewStatus: 'Completed',
+    finalDisposition: 'COMPLETED',
+    titleReviewNotes: 'Existing title retained because it was already compliant.',
+    titleStructureAssembly: { status: 'assembled', convertedFromRetain: true, qualifierRepairs: [
+      { qualifierId: 'displacement', key: 'engineSize', value: '3.5L' }
+    ] }
+  }) });
+
+  assert.equal(result.output.reviewStatus, 'Completed');
+  assert.doesNotMatch(result.output.reviewNotes, /retained/i);
+  assert.match(result.output.reviewNotes, /updated/i);
+});
+
+test('runtime removes unsupported condition claims from generated descriptions', async () => {
+  const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({
+    generatedTitle: '2014 Ford Engine 12345',
+    generatedDescription: 'Used OEM engine for a 2014 Ford.',
+    shortDescription: 'Used Ford engine.',
+    titleReviewStatus: 'Completed'
+  }, {
+    buildPrompt: () => ({ kind: 'prompt', userPayload: {
+      resolvedListing: { categoryPriorityEvidenceSources: [
+        { id: 'evidence-001', source: 'Item Specifics:Genuine OEM', evidence: 'Yes' }
+      ], titleFitmentCandidates: { eligibleCandidates: [] } }
+    } })
+  }) });
+
+  assert.equal(result.output.description, 'OEM engine for a 2014 Ford.');
+  assert.equal(result.output.shortDescription, 'Ford engine.');
+});
+
+test('runtime preserves a description condition claim supported by supplied evidence', async () => {
+  const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({
+    generatedTitle: '2014 Ford Engine 12345',
+    generatedDescription: 'Used OEM engine for a 2014 Ford.',
+    shortDescription: 'Used Ford engine.',
+    titleReviewStatus: 'Completed'
+  }, {
+    buildPrompt: () => ({ kind: 'prompt', userPayload: {
+      resolvedListing: { categoryPriorityEvidenceSources: [
+        { id: 'evidence-001', source: 'Condition', evidence: 'Used' }
+      ], titleFitmentCandidates: { eligibleCandidates: [] } }
+    } })
+  }) });
+
+  assert.match(result.output.description, /^Used OEM engine/);
+  assert.match(result.output.shortDescription, /^Used Ford engine/);
+});
+
+test('runtime removes configured never-introduce terms from descriptions', async () => {
+  const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({
+    generatedTitle: '2014 Ford Engine 12345',
+    generatedDescription: 'OEM long block assembly for a 2014 Ford.',
+    shortDescription: 'Ford Long Block engine.',
+    titleReviewStatus: 'Completed'
+  }, {
+    resolveRules: () => ({
+      listingContext: { ipnPrefix: '300' },
+      restrictedTerms: { rules: [
+        { id: 'long-block', term: 'Long Block', ruleType: 'never-introduce', scope: 'engine' }
+      ] },
+      categoryRules: [], flagReasons: [], systemRules: []
+    }),
+    buildPrompt: () => ({ kind: 'prompt', userPayload: {
+      resolvedListing: {
+        categoryPriorityEvidenceSources: [],
+        titleFitmentCandidates: { eligibleCandidates: [] }
+      }
+    } })
+  }) });
+
+  assert.equal(result.output.description, 'OEM assembly for a 2014 Ford.');
+  assert.equal(result.output.shortDescription, 'Ford engine.');
+});
+
 test('an unchanged title with unresolved AI concerns remains Needs Review', async () => {
   const currentTitle = '2010 Ford Fusion Starter Motor 12345';
   const result = await runTitleOptimizationRuntime({
@@ -542,6 +755,19 @@ test('rule-contract failures are not mislabeled as mechanical validation failure
   });
   assert.equal(decision.reviewReason, 'Title rule validation failed');
   assert.match(decision.reviewNotes, /Keyless Ignition/);
+});
+
+test('an AI Needs Review keeps its specific reason when rule checks also fail', () => {
+  const decision = decideAiTitle({
+    aiResult: { finalDisposition: 'NEEDS_REVIEW', titleReviewReason: 'Conflicting source data',
+      titleReviewNotes: 'The advertised model conflicts with structured vehicle evidence.' },
+    validationResult: { validatedTitle: '2010 Ford Engine 12345', violations: [
+      { checkId: 'vehicle-evidence', message: 'The selected application is unsupported.' }
+    ] }
+  });
+
+  assert.equal(decision.reviewReason, 'Conflicting source data');
+  assert.match(decision.reviewNotes, /advertised model conflicts/i);
 });
 
 test('AI decision consumes finalDisposition without requiring legacy titleReviewStatus', () => {
@@ -1430,6 +1656,21 @@ test('accepted output clears stale model review text', async () => {
   assert.ok(result.output.reviewNotes.length <= 240);
 });
 
+test('accepted output stores only the first concise AI decision sentence', async () => {
+  const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
+    executeAi: async () => ({
+      generatedTitle: '2010 Ford Fusion Starter Motor 12345',
+      finalDisposition: 'COMPLETED',
+      titleReviewNotes: 'Title updated with verified fitment. BEST and SAFE_FALLBACK were evaluated with internal evidence details.'
+    }),
+    validate: () => ({ outcome: 'PASS', validatedTitle: '2010 Ford Fusion Starter Motor 12345', violations: [], warnings: [] }),
+    decide: () => ({ decision: 'ACCEPT_CANDIDATE', finalTitle: '2010 Ford Fusion Starter Motor 12345', reviewRequired: false,
+      reviewReason: null, reviewNotes: '', degradationChecks: [] })
+  }) });
+
+  assert.equal(result.output.reviewNotes, 'Title updated with verified fitment.');
+});
+
 test('AI review notes are concise and do not copy long internal reasoning into Airtable', async () => {
   const longNotes = `${'The listing has several details to check. '.repeat(40)} Confirm the correct fitment.`;
   const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
@@ -1448,6 +1689,27 @@ test('AI review notes are concise and do not copy long internal reasoning into A
   assert.equal(result.output.reviewStatus, 'Needs Review');
   assert.ok(result.output.reviewNotes.length <= 240);
   assert.doesNotMatch(result.output.reviewNotes, /The listing has several details to check\. The listing has several details/);
+});
+
+test('runtime-generated review uses the actual failed check instead of stale AI completion notes', async () => {
+  const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
+    executeAi: async () => ({
+      generatedTitle: '2008-2011 Ford Taurus Engine Complete Assembly 1608456',
+      finalDisposition: 'COMPLETED',
+      titleReviewNotes: 'Kept 3.5L in the optimized title.'
+    }),
+    validate: () => ({ outcome: 'RETAIN_EXISTING_REQUIRED',
+      validatedTitle: '2008-2011 Ford Taurus Engine Complete Assembly 1608456',
+      violations: [{ checkId: 'vehicle-evidence', status: 'FAIL',
+        message: 'Vehicle year range is unsupported by the cited evidence.' }], warnings: [] }),
+    decide: () => ({ decision: 'NEEDS_REVIEW', finalTitle: '', reviewRequired: true,
+      reviewReason: 'Title rule validation failed', reviewNotes: 'Kept 3.5L in the optimized title.',
+      degradationChecks: [{ checkId: 'phase-e:vehicle-evidence', status: 'FAIL',
+        message: 'Vehicle year range is unsupported by the cited evidence.' }] })
+  }) });
+
+  assert.match(result.output.reviewNotes, /year range is unsupported/i);
+  assert.doesNotMatch(result.output.reviewNotes, /Kept 3\.5L/i);
 });
 
 test('accepted output uses concise user-facing notes', async () => {
