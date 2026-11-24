@@ -39,6 +39,35 @@ test('structured part Type participates in configured source priority ahead of b
   assert.equal(result.resolved.fields.part.resolvedSource, 'itemSpecifics');
 });
 
+test('a configured restricted descriptor does not replace category product identity', () => {
+  const runtimeSnapshot = snapshot();
+  runtimeSnapshot.sections.restrictedTerms = { available: true, items: [
+    { id: 'complete-assembly', term: 'Complete Assembly', ruleType: 'requires-authorization', enabled: true }
+  ] };
+  const result = normalizeAndResolveListing({ runtimeSnapshot, listingRecord: listing({
+    'Category Name': 'Engines',
+    'Item Specifics - All C: values relevant to item': JSON.stringify({ Type: 'Complete Assembly' })
+  }) });
+  assert.equal(result.resolved.fields.part.resolvedValue, 'Engines');
+  assert.equal(result.resolved.fields.part.resolvedSource, 'categoryConditions');
+  assert.equal(result.normalized.structured.itemSpecifics.value.Type, 'Complete Assembly');
+});
+
+test('a custom configured engine descriptor embedded in Type does not replace product identity', () => {
+  const runtimeSnapshot = snapshot();
+  runtimeSnapshot.sections.restrictedTerms = { available: true, items: [
+    { id: 'fully-dressed', term: 'Fully Dressed', ruleType: 'requires-authorization',
+      scope: 'engine', enabled: true }
+  ] };
+  const result = normalizeAndResolveListing({ runtimeSnapshot, listingRecord: listing({
+    'Category Name': 'Engines',
+    'Item Specifics - All C: values relevant to item': JSON.stringify({ Type: 'Engine Fully Dressed' })
+  }) });
+  assert.equal(result.resolved.fields.part.resolvedValue, 'Engines');
+  assert.equal(result.resolved.fields.part.resolvedSource, 'categoryConditions');
+  assert.equal(result.normalized.structured.itemSpecifics.value.Type, 'Engine Fully Dressed');
+});
+
 test('source derivation does not turn negative equipment or part-name wording into positive facts', () => {
   const result = normalizeAndResolveListing({ runtimeSnapshot: snapshot(), listingRecord: listing({
     'Item Title': '2012 Example Interior Rear View Mirror 00155',

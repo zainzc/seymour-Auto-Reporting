@@ -39,7 +39,11 @@ function removeUnsupportedDescriptionConditions(aiResult = {}, promptArtifact = 
     .filter(rule => normalizeText(rule?.ruleType).toLowerCase() === 'never-introduce')
     .map(rule => normalizeText(rule?.term))
     .filter(Boolean);
-  const unsupported = [...new Set([...unsupportedConditions, ...neverIntroduce])];
+  const evidenceCheckTerms = (ruleResolution?.restrictedTerms?.rules || [])
+    .filter(rule => normalizeText(rule?.ruleType).toLowerCase() === 'requires-authorization')
+    .map(rule => normalizeText(rule?.term))
+    .filter(term => term && !evidence.some(value => containsWholeWord(value, term)));
+  const unsupported = [...new Set([...unsupportedConditions, ...neverIntroduce, ...evidenceCheckTerms])];
   if (!unsupported.length) return aiResult;
   const clean = value => {
     let output = normalizeText(value);
@@ -157,7 +161,7 @@ function acceptedReviewNotes(aiResult = {}, _decision = {}, retainedExistingTitl
   if (retainedExistingTitle) {
     const notes = normalizeText(aiResult.titleReviewNotes);
     return notes && !/\b(?:rewrote|rewritten|removed|conflicts?|unsupported|unresolved|needs review)\b/i.test(notes)
-      ? conciseSentence(notes, 240)
+      ? conciseSentence(notes, 160)
       : 'Existing title retained: it already meets the supplied evidence and configured title rules.';
   }
   const assembly = aiResult.titleStructureAssembly || {};
@@ -182,7 +186,7 @@ function acceptedReviewNotes(aiResult = {}, _decision = {}, retainedExistingTitl
   const aiMarkedCompleted = normalizeText(aiResult.finalDisposition).toUpperCase() === 'COMPLETED' ||
     normalizeText(aiResult.titleReviewStatus).toLocaleLowerCase('en-US') === 'completed';
   if (aiMarkedCompleted && aiNotes && !/\b(?:needs review|unresolved|cannot verify|unsupported claim)\b/i.test(aiNotes)) {
-    return conciseSentence(aiNotes, 240);
+    return conciseSentence(aiNotes, 160);
   }
   if (retainedExistingTitle) {
     return 'Existing title retained: it already meets the supplied evidence and configured title rules.';

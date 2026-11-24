@@ -721,7 +721,15 @@ function candidate(field, source, value, priority, evidenceValue) {
   };
 }
 
-function candidatesForField(field, normalized, priorities) {
+function isConfiguredDescriptor(value, descriptorTerms = []) {
+  const source = ` ${normalizeCompare(value).replace(/[^a-z0-9]+/g, ' ').trim()} `;
+  return descriptorTerms.some(term => {
+    const target = normalizeCompare(term).replace(/[^a-z0-9]+/g, ' ').trim();
+    return target && source.includes(` ${target} `);
+  });
+}
+
+function candidatesForField(field, normalized, priorities, restrictedDescriptorTerms = []) {
   const priorityBySource = new Map(priorities.map(row => [row.key, row.priority]));
   const add = (out, source, value, evidenceValue) => {
     const text = normalizeText(value);
@@ -742,7 +750,12 @@ function candidatesForField(field, normalized, priorities) {
     add(out, 'brandMake', normalized.fields.brandMake?.value, normalized.fields.brandMake);
     add(out, 'partFitment', normalized.derived.makeFromFitment?.value, normalized.derived.makeFromFitment);
   } else if (field === 'part') {
-    add(out, 'itemSpecifics', itemSpecificValue(itemSpecifics, ITEM_SPECIFIC_ALIASES.part), normalized.structured.itemSpecifics);
+    const itemSpecificPart = itemSpecificValue(itemSpecifics, ITEM_SPECIFIC_ALIASES.part);
+    const categoryPart = normalized.derived.cleanedCategoryPart?.value ||
+      normalized.fields.categoryPart?.value || normalized.fields.conditionsOptions?.value;
+    if (!categoryPart || !isConfiguredDescriptor(itemSpecificPart, restrictedDescriptorTerms)) {
+      add(out, 'itemSpecifics', itemSpecificPart, normalized.structured.itemSpecifics);
+    }
     add(
       out,
       'categoryConditions',
@@ -840,8 +853,15 @@ function resolveSourcePriority({ runtimeSnapshot, normalizedListing, fields = []
       'vinIdentifier', 'illumination', 'paintCode', 'trim', 'lightingTechnology'
     ];
   const resolvedFields = {};
+  const restrictedDescriptorTerms = (runtimeSnapshot?.sections?.restrictedTerms?.items || [])
+    .filter(item => item?.enabled !== false && !item?.deletedAt)
+    .filter(item => ['remove-noise', 'requires-authorization'].includes(normalizeCompare(item?.ruleType)))
+    .map(item => normalizeText(item?.term))
+    .filter(Boolean);
   for (const field of requested) {
-    resolvedFields[field] = resolveField(field, candidatesForField(field, normalizedListing, priorities), runtimeSnapshot?.sections?.terminologyRules?.items || []);
+    resolvedFields[field] = resolveField(field,
+      candidatesForField(field, normalizedListing, priorities, restrictedDescriptorTerms),
+      runtimeSnapshot?.sections?.terminologyRules?.items || []);
   }
   return {
     contractVersion: 1,

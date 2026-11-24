@@ -503,12 +503,45 @@ test('version 3 accepts one title backed by a multi-row advertised application s
   assert.equal(result.selectedTitle, inputV3().finalTitle);
 });
 
-test('version 3 does not reinterpret AI fitment semantics after supplied references are valid', () => {
+test('version 3 rejects narrowing a supported advertised scope to one row', () => {
   const aiResult = inputV3({ selectedApplicationScope: { ...inputV3().selectedApplicationScope,
     yearRange: '2009-2010', applicationIds: ['app-2010'] } });
   const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'selected-scope-application-coverage'), true);
+});
+
+test('version 3 rejects a partial-year VIN restriction flattened across the advertised range', () => {
+  const partialPrompt = { userPayload: { resolvedListing: {
+    categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'Thru VIN 118028' }]
+  }, canonicalListingContext: { vehicle: { preferredYearScope: '2009-2010', eligibleApplications: [
+    { id: 'app-2009', startYear: 2009, endYear: 2009, evidence: '2009 Volvo V70 fuse box' },
+    { id: 'app-2010', startYear: 2010, endYear: 2010,
+      evidence: '2010 Volvo V70 fuse box thru VIN 118028' }
+  ] } } } };
+  const result = selectTitleCandidate(inputV3(), {}, source, partialPrompt);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'partial-scope-restriction'), true);
+});
+
+test('version 3 exposes configured-equivalent duplication as advisory only', () => {
+  const aiResult = inputV3({ requiredFacts: [],
+    selectedApplicationScope: { ...inputV3().selectedApplicationScope, productIdentity: 'Engine Control Module',
+      titleText: '2009-2010 Volvo 70 Series ECU Engine Control Module' },
+    finalTitle: '2009-2010 Volvo 70 Series ECU Engine Control Module 12345' });
+  const rules = { terminologyRules: [{ sourceTerm: 'Engine Control Module', replacementTerm: 'ECU' }] };
+  const result = selectTitleCandidate(aiResult, rules, source, promptV3);
   assert.equal(result.status, 'selected');
-  assert.equal(result.failedChecks.length, 0);
+  assert.equal(result.advisories.some(check => check.checkId === 'configured-redundancy'), true);
+});
+
+test('version 3 exposes justified omission normalization without blocking completion', () => {
+  const aiResult = inputV3({ optionalFacts: [{ id: 'tested', detail: 'Tested wording', titleText: 'Tested',
+    evidenceIds: ['evidence-1'], buyerValueRank: 1, included: false,
+    materiality: 'NONMATERIAL', omissionReason: 'NO_SPACE' }] });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'selected');
+  assert.deepEqual(result.normalizedOmissions, [{ id: 'tested', omissionReason: 'LOWER_BUYER_VALUE' }]);
 });
 
 test('version 3 rejects only objective title mechanics and invented references', () => {
@@ -571,6 +604,53 @@ test('version 3 rejects a final title that omits the selected application identi
   assert.equal(result.failedChecks.some(check => check.checkId === 'selected-scope-representation'), true);
 });
 
+test('version 3 treats misplaced detail metadata in scope titleText as advisory when title facts remain valid', () => {
+  const aiResult = inputV3({ selectedApplicationScope: { ...inputV3().selectedApplicationScope,
+    titleText: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Thru VIN 118028 12345' } });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.advisories.some(check => check.checkId === 'selected-scope-title-text'), true);
+});
+
+test('version 3 reports undeclared scope metadata as advisory without overriding the title decision', () => {
+  const aiResult = inputV3({ selectedApplicationScope: { ...inputV3().selectedApplicationScope,
+    titleText: '2009-2010 Volvo 70 Series Black Engine Bay Fuse Box' },
+  requiredFacts: [],
+  finalTitle: '2009-2010 Volvo 70 Series Black Engine Bay Fuse Box 12345' });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'undeclared-scope-detail'), false);
+  assert.equal(result.advisories.some(check => check.checkId === 'undeclared-scope-detail'), true);
+});
+
+test('version 3 accepts identity components separated by a supported product modifier', () => {
+  const aiResult = inputV3({ selectedApplicationScope: { ...inputV3().selectedApplicationScope,
+    productIdentity: 'Fuse Box', titleText: '2009-2010 Volvo 70 Series Fuse Box' },
+  requiredFacts: [{ id: 'rf-part', fact: 'Engine bay fuse box', titleText: 'Engine Bay Fuse Box',
+    evidenceIds: ['evidence-1'] }],
+  finalTitle: '2009-2010 Volvo 70 Series Engine Bay Fuse Box 12345' });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'selected-scope-representation'), false);
+});
+
+test('version 3 does not accept a different product that shares only one identity token', () => {
+  const aiResult = inputV3({ selectedApplicationScope: { ...inputV3().selectedApplicationScope,
+    productIdentity: 'Engine Control Module', titleText: '2009-2010 Volvo 70 Series Engine Control Module' },
+  requiredFacts: [], finalTitle: '2009-2010 Volvo 70 Series Engine Mount 12345' });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'selected-scope-representation'), true);
+});
+
+test('version 3 requires included optional titleText to appear in the final title', () => {
+  const aiResult = inputV3({ optionalFacts: [{ id: 'opt-cvt', detail: 'CVT', titleText: 'CVT',
+    evidenceIds: ['evidence-1'], included: true, materiality: 'USEFUL_OPTIONAL', omissionReason: 'INCLUDED' }] });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.failedChecks.some(check => check.checkId === 'optional-fact-representation'), true);
+});
+
 test('version 3 validates every restricted-term decision evidence reference', () => {
   const aiResult = inputV3({ restrictedTermDecisions: [{ id: 'rt-unused', term: 'Tested', used: false,
     evidenceVerified: false, evidenceIds: ['invented-evidence'] }] });
@@ -587,4 +667,72 @@ test('version 3 RETAIN_EXISTING requires byte-for-byte title equality', () => {
   const result = selectTitleCandidate(aiResult, {}, existingSource, promptV3);
   assert.equal(result.status, 'needs-review');
   assert.equal(result.failedChecks.some(check => check.checkId === 'retain-existing-mismatch'), true);
+});
+
+test('version 3 appends the complete immutable SKU to a SKU-free title body', () => {
+  const aiResult = inputV3({ titleBody: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Thru VIN 118028',
+    finalTitle: '' });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedTitle,
+    '2009-2010 Volvo 70 Series Engine Bay Fuse Box Thru VIN 118028 12345');
+});
+
+test('version 3 removes one complete optional fact at a time and never truncates SKU', () => {
+  const aiResult = inputV3({
+    titleBody: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Thru VIN 118028 Tested Genuine OEM',
+    finalTitle: '',
+    optionalFacts: [
+      { id: 'opt-oem', detail: 'OEM keyword', titleText: 'Genuine OEM', evidenceIds: ['evidence-1'],
+        buyerValueRank: 2, included: true, materiality: 'NONMATERIAL', omissionReason: 'INCLUDED',
+        removalClass: 'FILLER' },
+      { id: 'opt-tested', detail: 'Tested descriptor', titleText: 'Tested', evidenceIds: ['evidence-1'],
+        buyerValueRank: 1, included: true, materiality: 'USEFUL_OPTIONAL', omissionReason: 'INCLUDED',
+        removalClass: 'DESCRIPTOR' }
+    ]
+  });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'selected');
+  assert.equal(result.selectedTitle.endsWith(' 12345'), true);
+  assert.equal(result.selectedTitle.includes('OEM'), false);
+  assert.equal(result.selectedTitle.includes('Tested'), true);
+  assert.equal(result.selectedTitle.length <= 80, true);
+  assert.deepEqual(result.removedOptionalFactIds, ['opt-oem']);
+});
+
+test('version 3 repairs a legacy partial trailing SKU without preserving its fragment', () => {
+  const aiResult = inputV3({ titleBody: undefined,
+    finalTitle: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Thru VIN 118028 Extra Long Optional Words 123' });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.reviewDraft.endsWith(' 12345'), true);
+  assert.equal(result.reviewDraft.endsWith(' 123 12345'), false);
+});
+
+test('version 3 accepts concise equivalent wording for a required fact', () => {
+  const aiResult = inputV3({
+    requiredFacts: [{ id: 'rf-placement', fact: 'Quarter-panel mounted tail light',
+      titleText: 'Quarter Panel Mounted', evidenceIds: ['evidence-1'] }],
+    titleBody: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Quarter Panel', finalTitle: ''
+  });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.failedChecks.some(check => check.checkId === 'required-fact-representation'), false);
+});
+
+test('version 3 accepts canonical side equivalence without exact duplicated wording', () => {
+  const aiResult = inputV3({
+    requiredFacts: [{ id: 'rf-side', fact: 'Passenger right side',
+      titleText: 'Passenger Right RH', evidenceIds: ['evidence-1'] }],
+    titleBody: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Passenger RH', finalTitle: ''
+  });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.failedChecks.some(check => check.checkId === 'required-fact-representation'), false);
+});
+
+test('version 3 keeps complete SKU in the review draft when required content cannot fit', () => {
+  const requiredBody = `2009-2010 Volvo 70 Series Engine Bay Fuse Box ${'RequiredCompatibility'.repeat(3)}`;
+  const aiResult = inputV3({ titleBody: requiredBody, finalTitle: '', optionalFacts: [] });
+  const result = selectTitleCandidate(aiResult, {}, source, promptV3);
+  assert.equal(result.status, 'needs-review');
+  assert.equal(result.reviewDraft.endsWith(' 12345'), true);
+  assert.equal(result.reviewDraft.length > 80, true);
 });

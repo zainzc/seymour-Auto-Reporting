@@ -263,7 +263,7 @@ function phase74TitleCandidateResponseFormatV3() {
   return { type: 'json_schema', json_schema: { name: 'phase74_single_title_v3', strict: true, schema: {
     type: 'object', additionalProperties: false,
     required: ['titleCandidateContractVersion', 'titleAction', 'selectedApplicationScope', 'requiredFacts',
-      'optionalFacts', 'restrictedTermDecisions', 'finalTitle', 'generatedDescription',
+      'optionalFacts', 'restrictedTermDecisions', 'titleBody', 'generatedDescription',
       'shortDescription', 'reasoningSummary', 'finalDisposition', 'blockingIssues', 'titleReviewReason',
       'titleReviewNotes'],
     properties: {
@@ -283,16 +283,21 @@ function phase74TitleCandidateResponseFormatV3() {
           evidenceIds: nonEmptyStringArray
         } } },
       optionalFacts: { type: 'array', items: { type: 'object', additionalProperties: false,
-        required: ['id', 'detail', 'evidenceIds', 'buyerValueRank', 'included'], properties: {
-          id: { type: 'string' }, detail: { type: 'string' }, evidenceIds: stringArray,
-          buyerValueRank: { type: 'integer' }, included: { type: 'boolean' }
+        required: ['id', 'detail', 'titleText', 'evidenceIds', 'buyerValueRank', 'included',
+          'materiality', 'omissionReason', 'removalClass'], properties: {
+          id: { type: 'string' }, detail: { type: 'string' }, titleText: { type: 'string' },
+          evidenceIds: stringArray, buyerValueRank: { type: 'integer' }, included: { type: 'boolean' },
+          materiality: { type: 'string', enum: ['BUYER_CRITICAL', 'USEFUL_OPTIONAL', 'NONMATERIAL'] },
+          omissionReason: { type: 'string', enum: ['INCLUDED', 'NO_SPACE', 'REDUNDANT', 'UNSUPPORTED',
+            'CONTRADICTED', 'NOT_APPLICABLE', 'LOWER_BUYER_VALUE'] },
+          removalClass: { type: 'string', enum: ['SYNONYM', 'DUPLICATE', 'FILLER', 'MPN', 'DESCRIPTOR', 'OTHER'] }
         } } },
       restrictedTermDecisions: { type: 'array', items: { type: 'object', additionalProperties: false,
         required: ['id', 'term', 'used', 'evidenceVerified', 'evidenceIds'], properties: {
           id: { type: 'string' }, term: { type: 'string' }, used: { type: 'boolean' },
           evidenceVerified: { type: 'boolean' }, evidenceIds: stringArray
         } } },
-      finalTitle: { type: 'string', minLength: 1, maxLength: 80 },
+      titleBody: { type: 'string', minLength: 1 },
       generatedDescription: { type: 'string' }, shortDescription: { type: 'string' },
       reasoningSummary: { type: 'string' },
       finalDisposition: { type: 'string', enum: ['COMPLETED', 'NEEDS_REVIEW'] },
@@ -2613,6 +2618,12 @@ class Phase4AiEvaluatorService {
         id: normalizeText(item?.id), fact: normalizeText(item?.fact), detail: normalizeText(item?.detail),
         titleText: normalizeText(item?.titleText), protectedTokens: normalizeTextArray(item?.protectedTokens),
         evidenceIds: normalizeTextArray(item?.evidenceIds) })),
+      optionalFacts: (parsed.optionalFacts || []).map(item => ({ ...item,
+        id: normalizeText(item?.id), detail: normalizeText(item?.detail), titleText: normalizeText(item?.titleText),
+        evidenceIds: normalizeTextArray(item?.evidenceIds), buyerValueRank: Number(item?.buyerValueRank),
+        included: item?.included === true, materiality: normalizeText(item?.materiality).toUpperCase(),
+        omissionReason: normalizeText(item?.omissionReason).toUpperCase(),
+        removalClass: normalizeText(item?.removalClass).toUpperCase() || 'OTHER' })),
       titleCandidates: (parsed.titleCandidates || []).map(item => ({ ...item, level: normalizeText(item.level).toUpperCase(),
         title: normalizeText(item.title), characterCount: Number(item.characterCount),
         selectedApplicationId: normalizeText(item.selectedApplicationId),
@@ -2623,6 +2634,7 @@ class Phase4AiEvaluatorService {
         includedRequiredFactIds: normalizeTextArray(item.includedRequiredFactIds),
         includedOptionalFactIds: normalizeTextArray(item.includedOptionalFactIds),
         restrictedTermDecisionIds: normalizeTextArray(item.restrictedTermDecisionIds) })),
+      titleBody: typeof parsed.titleBody === 'string' ? normalizeText(parsed.titleBody) : '',
       finalTitle: typeof parsed.finalTitle === 'string' ? parsed.finalTitle : '',
       generatedDescription: normalizeText(parsed.generatedDescription), shortDescription: normalizeText(parsed.shortDescription),
       reasoningSummary: normalizeText(parsed.reasoningSummary), finalDisposition: disposition,

@@ -114,21 +114,24 @@ function snapshot(overrides = {}) {
   return base;
 }
 
-test('runtime prompt requests one complete final title instead of deterministic title segments', () => {
+test('runtime prompt requests one title body with an immutable runtime SKU suffix', () => {
   const artifact = buildTitleOptimizationRuntimePrompt(buildInputs());
   assert.equal(artifact.metadata.titleCandidateContractVersion, 3);
   assert.equal(artifact.userPayload.titleCandidateContractVersion, 3);
   assert.equal(artifact.userPayload.outputContract.singleFinalTitle, true);
+  assert.equal(artifact.userPayload.outputContract.aiReturnsSkuFreeTitleBody, true);
+  assert.equal(artifact.userPayload.outputContract.runtimeOwnsImmutableSkuSuffix, true);
+  assert.equal(artifact.userPayload.outputContract.runtimeRemovesOnlyCompleteOptionalFacts, true);
+  assert.equal(artifact.userPayload.outputContract.runtimeDoesNotRewriteTitleWording, false);
   const instructions = artifact.userPayload.titlePolicy.instructions.join(' ');
   assert.match(instructions, /one concise product identity/i);
-  assert.match(instructions, /final title.*selected scope and every requiredFact\.titleText/i);
+  assert.match(instructions, /titleBody.*selected scope and every requiredFact\.titleText/i);
   assert.match(instructions, /titleText is the only required-fact title representation/i);
   assert.match(instructions, /alternative application/i);
   assert.match(instructions, /BCM or Body Control Module/i);
-  assert.match(instructions, /one final title/i);
+  assert.match(instructions, /Return titleBody without the SKU/i);
   assert.doesNotMatch(instructions, /exact canonical wording into every candidate/i);
-  assert.match(instructions, /at most 80 JavaScript-style characters/i);
-  assert.doesNotMatch(instructions, /runtime assembles segments/i);
+  assert.match(instructions, /runtime appends the complete verified SKU/i);
 });
 
 function buildInputs(fieldOverrides = {}, snapshotOverrides = {}) {
@@ -293,7 +296,8 @@ test('prompt requires atomic required and optional classification by omission im
   assert.equal(classification.verificationEstablishesEligibilityNotNecessity, true);
   assert.equal(classification.splitCompositeEvidenceIntoAtomicFacts, true);
   assert.equal(classification.requiredOnlyWhenOmissionChangesIdentityOrCompatibility, true);
-  assert.equal(classification.optionalOmissionAloneCreatesReview, false);
+  assert.equal(classification.safeOptionalOmissionsAllowed, true);
+  assert.equal(classification.supportedBuyerSelectionDetailsCheckedAgainstFinalTitle, true);
   assert.match(instructions, /split.*combined.*feature.*smallest meaningful.*facts/i);
   assert.match(instructions, /do not mark.*entire.*feature bundle.*required/i);
   assert.match(instructions, /navigation.*RA4.*8\.4.*touchscreen.*Bluetooth/i);
@@ -380,6 +384,26 @@ test('generic Features remain visible to AI without becoming a required title se
     item.source === 'Item Specifics:Features' && item.evidence === 'Easy Installation'));
   assert.match(prompt.userPayload.titlePolicy.instructions.join(' '),
     /Item Specifics.*evidence candidate.*not automatic title content/i);
+});
+
+test('V3 budgets remaining space for supported buyer-useful identity details', () => {
+  const artifact = buildTitleOptimizationRuntimePrompt(buildInputs());
+  const instructions = artifact.userPayload.titlePolicy.instructions.join(' ');
+
+  assert.match(instructions, /maximize buyer-useful information/i);
+  assert.match(instructions, /engine size.*engine code.*transmission type.*production restriction/i);
+  assert.match(instructions, /LOWER_BUYER_VALUE.*specific supported reason/i);
+  assert.match(instructions, /do not return an intentionally sparse title/i);
+  assert.match(instructions, /verified MPN.*remaining space/i);
+});
+
+test('serialized V3 request gives the model ownership of year groups, SKU and length reduction', () => {
+  const payload = JSON.parse(JSON.stringify(buildTitleOptimizationRuntimePrompt(buildInputs()).userPayload));
+  const policy = payload.titlePolicy;
+  assert.equal(policy.titlePlanning.runtimeRewritesOverlengthTitle, false);
+  assert.equal(policy.segmentContract.runtimeRenderedKeys, undefined);
+  assert.doesNotMatch(JSON.stringify(policy.segmentContract), /runtime places|only the selected year or continuous/i);
+  assert.equal(payload.outputContract.singleFinalTitle, true);
 });
 
 test('specific supported product identity outranks a broad category label', () => {
@@ -1164,11 +1188,11 @@ test('candidate contract requires atomic qualifiers and one nonredundant identit
   assert.match(instructions, /Never stack an acronym with its expansion/i);
 });
 
-test('accuracy-first contract protects material side in one final title', () => {
+test('accuracy-first contract protects material side in one title body', () => {
   const artifact = buildTitleOptimizationRuntimePrompt(buildInputs());
   const instructions = JSON.stringify(artifact.userPayload.titlePolicy.instructions);
 
-  assert.match(instructions, /Return one final title/i);
+  assert.match(instructions, /Return titleBody without the SKU/i);
   assert.doesNotMatch(instructions, /SAFE_FALLBACK/i);
   assert.match(instructions, /side-specific product/i);
   assert.match(instructions, /must remain in the final title/i);
@@ -1188,17 +1212,34 @@ test('candidate contract reconciles required facts and one atomic advertised app
   assert.doesNotMatch(instructions, /protectedTokens/i);
   assert.match(instructions, /selectedApplicationScope/i);
   assert.match(instructions, /make and model together/i);
-  assert.match(instructions, /Before returning COMPLETED.*inspect finalTitle/i);
+  assert.match(instructions, /Before returning COMPLETED.*inspect titleBody/i);
 });
 
 test('runtime V3 prompt separates semantic facts from exact title representations and compacts once', () => {
   const artifact = buildTitleOptimizationRuntimePrompt(buildInputs());
   const instructions = JSON.stringify(artifact.userPayload.titlePolicy.instructions);
   assert.match(instructions, /fact describes the semantic requirement/i);
-  assert.match(instructions, /titleText must be copied exactly from finalTitle/i);
-  assert.match(instructions, /remove all included optional facts in reverse buyer-value order/i);
+  assert.match(instructions, /titleText must be copied exactly from titleBody/i);
+  assert.match(instructions, /one optional at a time in configured order and stop immediately when it fits/i);
   assert.match(instructions, /shorten required titleText only with a supplied or configured meaning-preserving equivalent/i);
   assert.match(instructions, /exact configured term/i);
+});
+
+test('runtime V3 prompt uses one SR-driven character budget sequence and structured omission reasons', () => {
+  const artifact = buildTitleOptimizationRuntimePrompt(buildInputs());
+  const instructions = artifact.userPayload.titlePolicy.instructions;
+  const joined = instructions.join(' ');
+  assert.equal(instructions.filter(item => /Character budget sequence:/i.test(item)).length, 1);
+  assert.match(joined, /SR-03, SR-07, SR-08, SR-14, and SR-15/i);
+  assert.match(joined, /specific product identity.*buyer-critical fitment.*verified SKU/i);
+  assert.match(joined, /synonym.*duplicate.*filler.*MPN.*descriptor/i);
+  assert.match(joined, /materiality.*omissionReason.*NO_SPACE/i);
+  assert.match(joined, /Do not include an optional fact merely because space remains/i);
+  assert.match(joined, /verified MPN.*space permits.*must not displace compatibility/i);
+  assert.match(joined, /CVT.*engine configuration.*vehicle variant.*production restriction/i);
+  assert.match(joined, /NO_SPACE.*actual final title length/i);
+  assert.match(joined, /Never invent or generalize vehicle compatibility/i);
+  assert.match(joined, /no atomic application row.*separate sources.*make\/model pair/i);
 });
 
 test('candidate contract preserves the preferred advertised year scope when supplied', () => {
@@ -1215,6 +1256,15 @@ test('candidate contract preserves disconnected advertised year groups together'
 
   assert.match(instructions, /multiple supplied application rows/i);
   assert.match(instructions, /support the advertised vehicle and year scope/i);
+});
+
+test('V3 prompt distinguishes selected title scope from compatibility rows and shared restrictions', () => {
+  const artifact = buildTitleOptimizationRuntimePrompt(buildInputs());
+  const instructions = JSON.stringify(artifact.userPayload.titlePolicy.instructions);
+
+  assert.match(instructions, /applicationIds.*only.*advertised title scope/i);
+  assert.match(instructions, /shared exclusion.*every selected.*buyer-critical/i);
+  assert.match(instructions, /year-specific.*omit.*rather than.*entire advertised range/i);
 });
 
 test('exposes donor notes as optional material-detail evidence without making them mandatory', () => {
@@ -1240,4 +1290,27 @@ test('includes extracted legacy Description donor notes without sending legacy H
   assert.deepEqual(listing.listingNoteEvidence.map(item => item.evidence), ['TRUNK LATCH ACTUATOR']);
   assert.equal(listing.categoryPriorityEvidenceSources.some(item =>
     item.source === 'Legacy Description Donor Note' && item.evidence === 'TRUNK LATCH ACTUATOR'), true);
+});
+
+test('V3 contract aligns scope identity, authoritative make, omissions, and descriptions', () => {
+  const artifact = buildTitleOptimizationRuntimePrompt(buildInputs());
+  const instructions = JSON.stringify(artifact.userPayload.titlePolicy.instructions);
+
+  assert.match(instructions, /selectedApplicationScope\.titleText.*only.*year.*make.*model.*product identity/i);
+  assert.match(instructions, /resolved authoritative make.*configured equivalent/i);
+  assert.match(instructions, /NO_SPACE.*invalid.*fits/i);
+  assert.match(instructions, /verified (?:MPN|Manufacturer Part Number).*remaining space/i);
+  assert.match(instructions, /restrictedTermDecisions.*title use/i);
+  assert.match(instructions, /description.*same supplied evidence/i);
+  assert.match(instructions, /Part Fitment is unavailable.*advertised.*not independently verified/i);
+  assert.match(instructions, /reserve.*complete.*SKU.*before.*optional/i);
+  assert.match(instructions, /never truncate.*SKU/i);
+});
+
+test('V3 contract assigns runtime ownership of the immutable SKU suffix', () => {
+  const artifact = buildTitleOptimizationRuntimePrompt(buildInputs());
+  const instructions = JSON.stringify(artifact.userPayload.titlePolicy.instructions);
+  assert.match(instructions, /return titleBody without the SKU/i);
+  assert.match(instructions, /runtime appends the complete verified SKU/i);
+  assert.match(instructions, /removalClass/i);
 });

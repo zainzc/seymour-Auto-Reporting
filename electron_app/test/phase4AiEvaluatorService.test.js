@@ -700,8 +700,12 @@ test('version 3 contract requests and parses one application scope and final tit
       titleText: '2009-2010 Volvo 70 Series Engine Bay Fuse Box', evidenceIds: ['evidence-1'] },
     requiredFacts: [{ id: 'rf-1', fact: 'VIN-bounded application',
       titleText: 'Thru VIN 118028', evidenceIds: ['evidence-1'] }],
-    optionalFacts: [], restrictedTermDecisions: [],
-    finalTitle: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Thru VIN 118028 986134',
+    optionalFacts: [{ id: 'of-mpn', detail: 'Manufacturer Part Number 312528417',
+      titleText: '312528417', evidenceIds: ['evidence-1'], buyerValueRank: 1,
+      included: false, materiality: 'USEFUL_OPTIONAL', omissionReason: 'LOWER_BUYER_VALUE',
+      removalClass: 'MPN' }],
+    restrictedTermDecisions: [],
+    titleBody: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Thru VIN 118028',
     generatedDescription: 'Description', shortDescription: 'Short', reasoningSummary: 'Supported.',
     finalDisposition: 'COMPLETED', blockingIssues: [], titleReviewReason: 'Completed',
     titleReviewNotes: 'Preserved the supported advertised scope and VIN restriction.'
@@ -719,7 +723,8 @@ test('version 3 contract requests and parses one application scope and final tit
   const schema = requestBody.response_format.json_schema.schema;
   assert.deepEqual(schema.properties.titleCandidateContractVersion.enum, [3]);
   assert.equal(schema.required.includes('selectedApplicationScope'), true);
-  assert.equal(schema.required.includes('finalTitle'), true);
+  assert.equal(schema.required.includes('titleBody'), true);
+  assert.equal(Object.hasOwn(schema.properties, 'finalTitle'), false);
   assert.equal(Object.hasOwn(schema.properties, 'titleCandidates'), false);
   assert.equal(Object.hasOwn(schema.properties, 'characterCount'), false);
   assert.deepEqual(schema.properties.requiredFacts.items.required, ['id', 'fact', 'titleText', 'evidenceIds']);
@@ -729,9 +734,19 @@ test('version 3 contract requests and parses one application scope and final tit
   assert.equal(schema.properties.selectedApplicationScope.properties.titleText.minLength, 1);
   assert.equal(schema.properties.requiredFacts.items.properties.titleText.minLength, 1);
   assert.equal(schema.properties.requiredFacts.items.properties.evidenceIds.minItems, 1);
-  assert.equal(schema.properties.finalTitle.maxLength, 80);
-  assert.equal(result.finalTitle, response.finalTitle);
+  assert.deepEqual(schema.properties.optionalFacts.items.required,
+    ['id', 'detail', 'titleText', 'evidenceIds', 'buyerValueRank', 'included', 'materiality', 'omissionReason',
+      'removalClass']);
+  assert.deepEqual(schema.properties.optionalFacts.items.properties.materiality.enum,
+    ['BUYER_CRITICAL', 'USEFUL_OPTIONAL', 'NONMATERIAL']);
+  assert.deepEqual(schema.properties.optionalFacts.items.properties.omissionReason.enum,
+    ['INCLUDED', 'NO_SPACE', 'REDUNDANT', 'UNSUPPORTED', 'CONTRADICTED', 'NOT_APPLICABLE', 'LOWER_BUYER_VALUE']);
+  assert.deepEqual(schema.properties.optionalFacts.items.properties.removalClass.enum,
+    ['SYNONYM', 'DUPLICATE', 'FILLER', 'MPN', 'DESCRIPTOR', 'OTHER']);
+  assert.equal(result.titleBody, response.titleBody);
+  assert.equal(result.finalTitle, '');
   assert.deepEqual(result.selectedApplicationScope.applicationIds, ['app-2009', 'app-2010']);
+  assert.deepEqual(result.optionalFacts[0], response.optionalFacts[0]);
 });
 
 test('version 3 rejects fine-tuned models that do not support string length constraints', async () => {

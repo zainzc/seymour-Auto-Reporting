@@ -556,6 +556,54 @@ test('runtime preserves a description condition claim supported by supplied evid
   assert.match(result.output.shortDescription, /^Used Ford engine/);
 });
 
+test('runtime removes an unsupported configured evidence-check descriptor from descriptions', async () => {
+  const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({
+    generatedTitle: '2014 Ford Engine 12345',
+    generatedDescription: 'Tested Ford engine for a 2014 vehicle.',
+    shortDescription: 'Tested Ford engine.',
+    titleReviewStatus: 'Completed'
+  }, {
+    resolveRules: () => ({
+      listingContext: { ipnPrefix: '300' },
+      restrictedTerms: { rules: [
+        { id: 'tested', term: 'Tested', ruleType: 'requires-authorization', scope: 'engine' }
+      ] },
+      categoryRules: [], flagReasons: [], systemRules: []
+    }),
+    buildPrompt: () => ({ kind: 'prompt', userPayload: { resolvedListing: {
+      categoryPriorityEvidenceSources: [], titleFitmentCandidates: { eligibleCandidates: [] }
+    } } })
+  }) });
+
+  assert.equal(result.output.description, 'Ford engine for a 2014 vehicle.');
+  assert.equal(result.output.shortDescription, 'Ford engine.');
+  assert.equal(result.output.reviewStatus, 'Completed');
+});
+
+test('runtime preserves a configured evidence-check descriptor supported by supplied evidence', async () => {
+  const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({
+    generatedTitle: '2014 Ford Engine 12345',
+    generatedDescription: 'Tested Ford engine.', shortDescription: 'Tested engine.',
+    titleReviewStatus: 'Completed'
+  }, {
+    resolveRules: () => ({
+      listingContext: { ipnPrefix: '300' },
+      restrictedTerms: { rules: [
+        { id: 'tested', term: 'Tested', ruleType: 'requires-authorization', scope: 'engine' }
+      ] },
+      categoryRules: [], flagReasons: [], systemRules: []
+    }),
+    buildPrompt: () => ({ kind: 'prompt', userPayload: { resolvedListing: {
+      categoryPriorityEvidenceSources: [
+        { id: 'evidence-tested', source: 'Existing Title', evidence: '2014 Ford Engine Tested' }
+      ], titleFitmentCandidates: { eligibleCandidates: [] }
+    } } })
+  }) });
+
+  assert.equal(result.output.description, 'Tested Ford engine.');
+  assert.equal(result.output.shortDescription, 'Tested engine.');
+});
+
 test('runtime removes configured never-introduce terms from descriptions', async () => {
   const result = await runTitleOptimizationRuntime({ dependencies: aiLedDependencies({
     generatedTitle: '2014 Ford Engine 12345',
@@ -1733,7 +1781,7 @@ test('accepted output uses concise user-facing notes', async () => {
   assert.doesNotMatch(result.output.reviewNotes, /internal|cited fitment rows/i);
 });
 
-test('accepted AI review notes are capped at 240 characters', async () => {
+test('accepted AI review notes are capped at 160 characters', async () => {
   const note = 'The title uses the advertised application supported by the supplied fitment rows. '.repeat(5);
   const result = await runTitleOptimizationRuntime({ dependencies: dependencies({
     executeAi: async () => ({ generatedTitle: 'Accepted title 00123', titleReviewStatus: 'Completed', titleReviewNotes: note }),
@@ -1742,7 +1790,7 @@ test('accepted AI review notes are capped at 240 characters', async () => {
       reviewReason: null, reviewNotes: '', degradationChecks: [] })
   }) });
 
-  assert.ok(result.output.reviewNotes.length <= 240);
+  assert.ok(result.output.reviewNotes.length <= 160);
   assert.match(result.output.reviewNotes, /^The title uses the advertised application/);
 });
 
