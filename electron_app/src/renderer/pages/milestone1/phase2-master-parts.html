@@ -180,6 +180,61 @@
       font-family: inherit;
     }
 
+    .secret-input-wrap {
+      position: relative;
+      width: 100%;
+    }
+
+    .secret-input-wrap input[type="password"] {
+      padding-right: 78px;
+    }
+
+    .secret-copy-button {
+      position: absolute;
+      top: 50%;
+      right: 6px;
+      transform: translateY(-50%);
+      min-width: 60px;
+      height: 32px;
+      padding: 0 10px;
+      border: 1px solid #b8cbe3;
+      border-radius: 7px;
+      background: #f3f7fc;
+      color: #174d82;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+
+    .secret-copy-button:hover {
+      background: #e7f0fb;
+      border-color: #8fb0d5;
+    }
+
+    .secret-copy-button:focus-visible {
+      outline: 3px solid rgba(11, 92, 171, 0.25);
+      outline-offset: 2px;
+    }
+
+    .secret-copy-button[data-state="copied"] {
+      background: #e6f7f1;
+      border-color: #9bd8c4;
+      color: #087456;
+    }
+
+    .secret-copy-button[data-state="error"] {
+      background: #fff0ef;
+      border-color: #e1aaa5;
+      color: #9b302a;
+    }
+
+    .secret-copy-button:disabled {
+      cursor: not-allowed;
+      opacity: 0.65;
+    }
+
     .picker-row {
       display: flex;
       gap: 10px;
@@ -2394,7 +2449,85 @@
 
     let progressListenersAttached = false;
 
+    async function copySecretWithFallback(value) {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(value);
+        return;
+      }
+
+      const textarea = document.createElement('textarea');
+      textarea.value = value;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.left = '-9999px';
+      document.body.appendChild(textarea);
+      textarea.select();
+
+      try {
+        if (!document.execCommand('copy')) {
+          throw new Error('Unable to copy');
+        }
+      } finally {
+        textarea.remove();
+      }
+    }
+
+    function copyFailed(button, message = 'Unable to copy') {
+      button.dataset.state = 'error';
+      button.textContent = 'Failed';
+      button.setAttribute('aria-label', message);
+    }
+
+    function setupSecretCopyButtons() {
+      document.querySelectorAll('input[type="password"]').forEach((input) => {
+        if (input.dataset.copyControlReady === 'true') return;
+
+        const wrap = document.createElement('div');
+        wrap.className = 'secret-input-wrap';
+        input.parentNode.insertBefore(wrap, input);
+        wrap.appendChild(input);
+
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'secret-copy-button';
+        button.textContent = 'Copy';
+
+        const label = input.id
+          ? document.querySelector(`label[for="${input.id}"]`)
+          : null;
+        const fieldName = label?.textContent?.trim() || input.getAttribute('aria-label') || 'secret';
+        const defaultAriaLabel = `Copy ${fieldName} value`;
+        button.setAttribute('aria-label', `Copy ${fieldName} value`);
+
+        button.addEventListener('click', async () => {
+          const value = input.value;
+          button.disabled = true;
+
+          try {
+            if (!value) throw new Error('Unable to copy an empty value');
+            await copySecretWithFallback(value);
+            button.dataset.state = 'copied';
+            button.textContent = 'Copied';
+            button.setAttribute('aria-label', `${fieldName} value copied`);
+          } catch (error) {
+            copyFailed(button, `Unable to copy ${fieldName} value`);
+          }
+
+          window.setTimeout(() => {
+            delete button.dataset.state;
+            button.textContent = 'Copy';
+            button.setAttribute('aria-label', defaultAriaLabel);
+            button.disabled = false;
+          }, 1600);
+        });
+
+        wrap.appendChild(button);
+        input.dataset.copyControlReady = 'true';
+      });
+    }
+
     window.addEventListener('load', async () => {
+      setupSecretCopyButtons();
       await loadPersistedActivityLogs();
       setHealthLoadingState();
       attachProgressListener();
