@@ -134,6 +134,29 @@ test('version 3 runtime persists one mechanically valid AI title without semanti
   assert.equal(result.ruleDecision.aiRuleDecisions.runtimeCharacterCount, response.finalTitle.length);
 });
 
+test('runtime supplies the exact V3 title-body budget after reserving SKU and separator', async () => {
+  let receivedArtifact;
+  const response = {
+    titleCandidateContractVersion: 3, titleAction: 'REWRITE',
+    selectedApplicationScope: { applicationIds: [], yearRange: '2014', make: 'Buick', model: 'Lacrosse',
+      productIdentity: 'Window Switch', titleText: '2014 Buick Lacrosse Window Switch', evidenceIds: [] },
+    requiredFacts: [], optionalFacts: [], restrictedTermDecisions: [],
+    titleBody: '2014 Buick Lacrosse Window Switch', titleBodyCharacterCount: 33,
+    finalDisposition: 'COMPLETED', blockingIssues: [], generatedDescription: 'Description',
+    shortDescription: 'Short', reasoningSummary: 'Supported.', titleReviewReason: 'Completed',
+    titleReviewNotes: 'Supported.'
+  };
+  await runRuntime({ dependencies: aiLedDependencies(response, {
+    buildPrompt: () => ({ kind: 'prompt', metadata: { titleCandidateContractVersion: 3 },
+      userPayload: { titleCandidateContractVersion: 3, resolvedListing: {
+        categoryPriorityEvidenceSources: [], titleFitmentCandidates: { eligibleCandidates: [] }
+      } } }),
+    executeAi: async ({ promptArtifact }) => { receivedArtifact = promptArtifact; return response; }
+  }) });
+  assert.equal(receivedArtifact.userPayload.runtimeBudgetContext.requiredSkuSuffix, '12345');
+  assert.equal(receivedArtifact.userPayload.runtimeBudgetContext.maximumTitleBodyCharacters, 74);
+});
+
 test('candidate runtime completes an actually under-80 title despite an incorrect AI length blocker', async () => {
   const response = {
     titleCandidateContractVersion: 1, titleAction: 'REWRITE',

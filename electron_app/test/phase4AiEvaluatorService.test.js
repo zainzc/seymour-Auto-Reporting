@@ -705,7 +705,10 @@ test('version 3 contract requests and parses one application scope and final tit
       included: false, materiality: 'USEFUL_OPTIONAL', omissionReason: 'LOWER_BUYER_VALUE',
       removalClass: 'MPN' }],
     restrictedTermDecisions: [],
+    sourceFactDecisions: { 'source-fact-001': { disposition: 'INCLUDED', titleText: 'Thru VIN 118028',
+      evidenceIds: ['evidence-1'], reason: 'The VIN boundary controls selected compatibility.' } },
     titleBody: '2009-2010 Volvo 70 Series Engine Bay Fuse Box Thru VIN 118028',
+    titleBodyCharacterCount: 64,
     generatedDescription: 'Description', shortDescription: 'Short', reasoningSummary: 'Supported.',
     finalDisposition: 'COMPLETED', blockingIssues: [], titleReviewReason: 'Completed',
     titleReviewNotes: 'Preserved the supported advertised scope and VIN restriction.'
@@ -715,7 +718,10 @@ test('version 3 contract requests and parses one application scope and final tit
 
   const result = await service.generateTitleAndDescriptionFromRuntimePrompt({
     systemMessage: 'Return JSON.', metadata: { titleCandidateContractVersion: 3 },
-    userPayload: { titleCandidateContractVersion: 3, resolvedListing: {
+    userPayload: { titleCandidateContractVersion: 3,
+      sourceFactInventory: [{ id: 'source-fact-001', kind: 'FITMENT_CUTOFF', text: 'Thru VIN 118028',
+        evidenceIds: ['evidence-1'], applicationIds: ['app-2010'], yearScopes: ['2010'] }],
+      resolvedListing: {
       categoryPriorityEvidenceSources: [{ id: 'evidence-1', evidence: 'supported' }]
     } }
   });
@@ -724,6 +730,8 @@ test('version 3 contract requests and parses one application scope and final tit
   assert.deepEqual(schema.properties.titleCandidateContractVersion.enum, [3]);
   assert.equal(schema.required.includes('selectedApplicationScope'), true);
   assert.equal(schema.required.includes('titleBody'), true);
+  assert.equal(schema.required.includes('titleBodyCharacterCount'), true);
+  assert.equal(schema.properties.titleBodyCharacterCount.type, 'integer');
   assert.equal(Object.hasOwn(schema.properties, 'finalTitle'), false);
   assert.equal(Object.hasOwn(schema.properties, 'titleCandidates'), false);
   assert.equal(Object.hasOwn(schema.properties, 'characterCount'), false);
@@ -740,13 +748,23 @@ test('version 3 contract requests and parses one application scope and final tit
   assert.deepEqual(schema.properties.optionalFacts.items.properties.materiality.enum,
     ['BUYER_CRITICAL', 'USEFUL_OPTIONAL', 'NONMATERIAL']);
   assert.deepEqual(schema.properties.optionalFacts.items.properties.omissionReason.enum,
-    ['INCLUDED', 'NO_SPACE', 'REDUNDANT', 'UNSUPPORTED', 'CONTRADICTED', 'NOT_APPLICABLE', 'LOWER_BUYER_VALUE']);
+    ['INCLUDED', 'NO_SPACE', 'REDUNDANT', 'UNSUPPORTED', 'CONTRADICTED', 'NOT_APPLICABLE', 'SAFE_IN_FITMENT',
+      'LOWER_BUYER_VALUE']);
   assert.deepEqual(schema.properties.optionalFacts.items.properties.removalClass.enum,
     ['SYNONYM', 'DUPLICATE', 'FILLER', 'MPN', 'DESCRIPTOR', 'OTHER']);
+  assert.equal(schema.properties.optionalFacts.items.properties.buyerValueRank.minimum, 1);
+  assert.equal(schema.properties.blockingIssues.items.properties.code.minLength, 1);
+  assert.equal(schema.properties.blockingIssues.items.properties.detail.minLength, 1);
+  assert.equal(schema.required.includes('sourceFactDecisions'), true);
+  assert.deepEqual(schema.properties.sourceFactDecisions.required, ['source-fact-001']);
+  assert.deepEqual(schema.properties.sourceFactDecisions.properties['source-fact-001'].properties.disposition.enum,
+    ['INCLUDED', 'SAFE_TO_OMIT', 'NOT_APPLICABLE', 'BLOCKING']);
   assert.equal(result.titleBody, response.titleBody);
+  assert.equal(result.titleBodyCharacterCount, response.titleBodyCharacterCount);
   assert.equal(result.finalTitle, '');
   assert.deepEqual(result.selectedApplicationScope.applicationIds, ['app-2009', 'app-2010']);
   assert.deepEqual(result.optionalFacts[0], response.optionalFacts[0]);
+  assert.deepEqual(result.sourceFactDecisions, response.sourceFactDecisions);
 });
 
 test('version 3 rejects fine-tuned models that do not support string length constraints', async () => {

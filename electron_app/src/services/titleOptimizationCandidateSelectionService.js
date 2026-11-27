@@ -31,12 +31,57 @@ function normalizedIdentityTokens(value) {
     .map(token => token.endsWith('s') && token.length > 3 ? token.slice(0, -1) : token);
 }
 
+function looseAlphaNumericPhrase(title, value) {
+  const compact = text(value).replace(/[^A-Za-z0-9]/g, '');
+  if (!compact) return false;
+  const pattern = [...compact].map(character => character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('[^A-Za-z0-9]*');
+  return new RegExp(`(^|[^A-Za-z0-9])${pattern}(?=$|[^A-Za-z0-9])`, 'i').test(text(title));
+}
+
+function identityComponentIsRepresented(title, value, ruleResolution = {}, component = '') {
+  if (!text(value)) return true;
+  if (component === 'year') {
+    const groups = input => [...text(input).matchAll(/\b((?:19|20)\d{2})(?:\s*-\s*((?:19|20)\d{2}))?\b/g)]
+      .map(match => match[2] ? `${match[1]}-${match[2]}` : match[1]);
+    const expected = groups(value);
+    const actual = new Set(groups(title));
+    if (expected.length && expected.every(group => actual.has(group))) return true;
+  }
+  if (containsRepresentation(title, value) ||
+      stripConfiguredIdentityEquivalents(title, value, ruleResolution) !== normalize(title)) return true;
+  if (component === 'model' && looseAlphaNumericPhrase(title, value)) return true;
+  if (component === 'make') {
+    const tokens = text(value).split(/\s+/).filter(Boolean);
+    const inventoryClasses = new Set(['truck']);
+    if (tokens.length > 1 && inventoryClasses.has(normalize(tokens.at(-1)))) {
+      return containsRepresentation(title, tokens.slice(0, -1).join(' '));
+    }
+  }
+  return false;
+}
+
+function buyerFacingMake(value) {
+  const tokens = text(value).split(/\s+/).filter(Boolean);
+  return tokens.length > 1 && normalize(tokens.at(-1)) === 'truck'
+    ? tokens.slice(0, -1).join(' ') : text(value);
+}
+
+function modelIsRepresented(title, make, model, ruleResolution = {}) {
+  const value = text(model);
+  if (!/^\d{1,2}$/.test(value)) {
+    return identityComponentIsRepresented(title, value, ruleResolution, 'model');
+  }
+  const makes = [...new Set([text(make), buyerFacingMake(make)].filter(Boolean))];
+  return makes.some(candidate => containsRepresentation(title, `${candidate} ${value}`));
+}
+
 function scopeIdentityIsRepresented(title, scope = {}, ruleResolution = {}) {
-  const scalarFields = [scope.yearRange, scope.make, scope.model].map(text).filter(Boolean);
-  const scalarPresent = scalarFields.every(value => containsRepresentation(title, value) ||
-    stripConfiguredIdentityEquivalents(title, value, ruleResolution) !== normalize(title));
+  const scalarPresent = identityComponentIsRepresented(title, scope.yearRange, ruleResolution, 'year') &&
+    identityComponentIsRepresented(title, scope.make, ruleResolution, 'make') &&
+    modelIsRepresented(title, scope.make, scope.model, ruleResolution);
   const productTokens = normalizedIdentityTokens(scope.productIdentity)
-    .filter(token => !['assembly', 'assm', 'assy'].includes(token));
+    .filter(token => !['assembly', 'assm', 'assy', 'with', 'without', 'and', 'for', 'of', 'the'].includes(token));
   const titleTokens = new Set(normalizedIdentityTokens(title));
   const configuredProductEquivalent = stripConfiguredIdentityEquivalents(title, scope.productIdentity, ruleResolution) !==
     normalize(title);
@@ -77,6 +122,15 @@ function suppliedEvidenceIds(promptArtifact = {}) {
     for (const id of application.sourceRowIds || []) if (text(id)) ids.add(text(id));
   }
   return ids;
+}
+
+function sourceTitleEvidenceIds(promptArtifact = {}) {
+  const currentTitle = normalize(promptArtifact?.userPayload?.existingTitle?.currentTitle ||
+    promptArtifact?.userPayload?.canonicalListingContext?.existingTitle);
+  return new Set((promptArtifact?.userPayload?.resolvedListing?.categoryPriorityEvidenceSources || [])
+    .filter(item => normalize(item?.source) === 'current ebay title' ||
+      (currentTitle && normalize(item?.evidence) === currentTitle))
+    .map(item => text(item?.id)).filter(Boolean));
 }
 
 function sourceSku(sourceResolution = {}, ruleResolution = {}) {
@@ -155,6 +209,16 @@ function removeWholeRepresentation(value, representation) {
     .replace(/\s+([,;:])/g, '$1').replace(/([,;:])\s*$/g, ''));
 }
 
+function removeRedundantRepresentation(value, shorter, longer) {
+  const marker = '__phase74_longer_optional__';
+  const longPhrase = text(longer);
+  if (!longPhrase) return text(value);
+  const escaped = longPhrase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+  const protectedValue = text(value).replace(new RegExp(`(^|[^A-Za-z0-9])${escaped}(?=$|[^A-Za-z0-9])`, 'i'),
+    (_, prefix) => `${prefix}${marker}`);
+  return text(removeWholeRepresentation(protectedValue, shorter).replace(marker, longPhrase));
+}
+
 function stripSkuFromBody(value, sku, skuSuffix, legacy = false) {
   let body = text(value);
   if (!sku) return body;
@@ -170,30 +234,104 @@ function stripSkuFromBody(value, sku, skuSuffix, legacy = false) {
   return body;
 }
 
-function buildImmutableSkuTitle(aiResult = {}, sku = '', skuSuffix = '') {
+function isBuyerUsefulOptionalFact(fact = {}) {
+  return /\b(?:manufacturer\s+part\s+number|mpn\b|engine\s+(?:size|displacement|code)|\d(?:\.\d)?l\b|turbo(?:charged)?\b|cvt\b|transmission\s+(?:type|code)|automatic\s+transmission|manual\s+transmission|drive\s*train|drivetrain|awd\b|4wd\b|4x4\b|body\s+style|production\s+(?:date|restriction)|build\s+date|(?:thru|through|from|before|after)\s+(?:vin|\d{1,2}\/)|with(?:out)?\s+(?:sunroof|automatic\s+temperature\s+control))\b/i
+    .test(`${text(fact?.id)} ${text(fact?.detail)} ${text(fact?.titleText)}`);
+}
+
+function factHasPartialSelectedScopeSupport(fact = {}, aiResult = {}, promptArtifact = {}) {
+  const selectedIds = new Set((aiResult?.selectedApplicationScope?.applicationIds || []).map(text).filter(Boolean));
+  if (selectedIds.size < 2) return false;
+  const applications = (promptArtifact?.userPayload?.canonicalListingContext?.vehicle?.eligibleApplications || [])
+    .filter(application => selectedIds.has(text(application?.id)) ||
+      (application?.sourceRowIds || []).some(id => selectedIds.has(text(id))));
+  if (applications.length < 2) return false;
+  const representation = text(fact?.titleText);
+  const supportCount = applications.filter(application => {
+    const evidence = [application?.evidence, ...(application?.sourceRows || []).map(row => row?.evidence)]
+      .map(text).filter(Boolean).join(' ');
+    return factRepresentationIsPresent(evidence, representation);
+  }).length;
+  return supportCount > 0 && supportCount < applications.length;
+}
+
+function buildImmutableSkuTitle(aiResult = {}, sku = '', skuSuffix = '', sourceTitleIds = new Set(),
+  suppliedIds = new Set(), promptArtifact = {}) {
   const hasBody = typeof aiResult.titleBody === 'string' && text(aiResult.titleBody);
   let body = stripSkuFromBody(hasBody ? aiResult.titleBody : aiResult.finalTitle, sku, skuSuffix, !hasBody);
+  const retainExisting = normalize(aiResult.titleAction) === 'retain_existing';
   const removedOptionalFactIds = [];
+  const removedOptionalFactReasons = {};
+  const restoredOptionalFactIds = [];
   const requiredRepresentations = (aiResult.requiredFacts || []).map(item => text(item?.titleText)).filter(Boolean);
   const removalOrder = { SYNONYM: 1, DUPLICATE: 2, FILLER: 3, MPN: 4, DESCRIPTOR: 5, OTHER: 6 };
-  const removable = (aiResult.optionalFacts || []).filter(item => item?.included === true &&
-    text(item?.materiality).toUpperCase() !== 'BUYER_CRITICAL' && text(item?.titleText) &&
-    !requiredRepresentations.some(required => normalize(required) === normalize(item.titleText)))
+  const removable = (retainExisting ? [] : (aiResult.optionalFacts || [])).map((fact, index) => ({ fact, index,
+    sourceTitlePriority: text(fact?.materiality).toUpperCase() === 'USEFUL_OPTIONAL' &&
+      !['MPN', 'SYNONYM', 'DUPLICATE', 'FILLER'].includes(text(fact?.removalClass).toUpperCase()) &&
+      (fact?.evidenceIds || []).some(id => sourceTitleIds.has(text(id))) }))
+    .filter(({ fact }) => fact?.included === true &&
+      text(fact?.materiality).toUpperCase() !== 'BUYER_CRITICAL' && text(fact?.titleText) &&
+      !requiredRepresentations.some(required => normalize(required) === normalize(fact.titleText)))
     .sort((left, right) =>
-      (removalOrder[text(left?.removalClass).toUpperCase()] || 99) -
-      (removalOrder[text(right?.removalClass).toUpperCase()] || 99) ||
-      Number(right?.buyerValueRank || 0) - Number(left?.buyerValueRank || 0));
+      (removalOrder[text(left.fact?.removalClass).toUpperCase()] || 99) -
+      (removalOrder[text(right.fact?.removalClass).toUpperCase()] || 99) ||
+      Number(left.sourceTitlePriority) - Number(right.sourceTitlePriority) ||
+      Number(right.fact?.buyerValueRank || 0) - Number(left.fact?.buyerValueRank || 0) ||
+      right.index - left.index)
+    .map(({ fact }) => fact);
+  const includedOptional = (aiResult.optionalFacts || []).filter(item => item?.included === true &&
+    text(item?.titleText));
+  const restorable = (retainExisting ? [] : (aiResult.optionalFacts || []))
+    .filter(fact => {
+    const materiality = text(fact?.materiality).toUpperCase();
+    const reason = text(fact?.omissionReason).toUpperCase();
+    const citedIds = (fact?.evidenceIds || []).map(text).filter(Boolean);
+    const citesSuppliedEvidence = citedIds.some(id => suppliedIds.has(id));
+    const citesSourceTitle = citedIds.some(id => sourceTitleIds.has(id));
+    const falseNoSpace = reason === 'NO_SPACE' && citesSuppliedEvidence &&
+      (materiality === 'BUYER_CRITICAL' ||
+        (materiality === 'USEFUL_OPTIONAL' && isBuyerUsefulOptionalFact(fact)));
+    const avoidableSourceLoss = reason === 'LOWER_BUYER_VALUE' && materiality === 'USEFUL_OPTIONAL' &&
+      citesSourceTitle && citesSuppliedEvidence && isBuyerUsefulOptionalFact(fact);
+    return fact?.included !== true && text(fact?.titleText) &&
+      (falseNoSpace || avoidableSourceLoss) && !factRepresentationIsPresent(body, fact.titleText) &&
+      !factHasPartialSelectedScopeSupport(fact, aiResult, promptArtifact);
+  })
+    .sort((left, right) => Number(left?.buyerValueRank || 999) - Number(right?.buyerValueRank || 999));
+  for (const fact of restorable) {
+    const candidateBody = text(`${body} ${text(fact.titleText)}`);
+    const candidateTitle = text([candidateBody, skuSuffix].filter(Boolean).join(' '));
+    if (candidateTitle.length > 80) continue;
+    body = candidateBody;
+    restoredOptionalFactIds.push(text(fact.id));
+  }
+  for (const fact of removable) {
+    const shorter = normalize(fact.titleText);
+    const containing = includedOptional.find(other => other !== fact &&
+      normalize(other.titleText) !== shorter && containsRepresentation(other.titleText, fact.titleText) &&
+      factRepresentationIsPresent(body, other.titleText));
+    if (!containing) continue;
+    const reduced = removeRedundantRepresentation(body, fact.titleText, containing.titleText);
+    if (reduced === body) continue;
+    body = reduced;
+    const id = text(fact.id);
+    removedOptionalFactIds.push(id);
+    removedOptionalFactReasons[id] = 'REDUNDANT';
+  }
   const compose = () => text([body, skuSuffix].filter(Boolean).join(' '));
   let title = compose();
   for (const fact of removable) {
     if (title.length <= 80) break;
+    if (removedOptionalFactIds.includes(text(fact.id))) continue;
     const reduced = removeWholeRepresentation(body, fact.titleText);
     if (reduced === body) continue;
     body = reduced;
-    removedOptionalFactIds.push(text(fact.id));
+    const id = text(fact.id);
+    removedOptionalFactIds.push(id);
+    removedOptionalFactReasons[id] = 'NO_SPACE';
     title = compose();
   }
-  return { body, title, removedOptionalFactIds };
+  return { body, title, removedOptionalFactIds, removedOptionalFactReasons, restoredOptionalFactIds };
 }
 
 function includedMaterialIds(aiResult = {}) {
@@ -214,6 +352,39 @@ function uniqueChecks(checks = []) {
     seen.add(key);
     return true;
   });
+}
+
+const EVIDENCE_FREE_OBJECTIVE_BLOCKERS = new Set([
+  'MISSING_VERIFIED_SKU',
+  'SKU_UNAVAILABLE',
+  'VERIFIED_SKU_UNAVAILABLE'
+]);
+
+function normalizedBlockerCode(value) {
+  return text(value).toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+}
+
+function isObjectiveLengthBlocker(issue = {}) {
+  const code = normalizedBlockerCode(issue.code);
+  const detail = text(issue.detail);
+  return code.includes('LENGTH') || code.includes('OVER_80') || code.includes('TOO_LONG') ||
+    (code.includes('TITLE') && code.includes('CHAR')) ||
+    /(?:over|exceed(?:s|ed)?|more than)\s*80|\d+[- ]character.*limit|character limit|character.*budget|body limit|title length|too long/i.test(detail);
+}
+
+function blockerEvidenceValidation(issue = {}, evidenceIds = new Set(), sku = '') {
+  const code = normalizedBlockerCode(issue.code);
+  const detail = text(issue.detail);
+  const cited = (issue.evidenceIds || []).map(text).filter(Boolean);
+  if (!code || !detail) return { valid: false, message: 'Blocking issue code and detail are required.' };
+  if (cited.some(id => !evidenceIds.has(id))) {
+    return { valid: false, message: `Blocking issue ${code} references evidence that was not supplied.` };
+  }
+  if (cited.length) return { valid: true };
+  const missingSkuCode = EVIDENCE_FREE_OBJECTIVE_BLOCKERS.has(code) ||
+    (code.includes('SKU') && /(?:MISSING|UNAVAILABLE|ABSENT|NOT_FOUND)/.test(code));
+  if (!sku && missingSkuCode) return { valid: true };
+  return { valid: false, message: `Blocking issue ${code} must cite supplied evidence.` };
 }
 
 function yearRangesCover(scope, applications = []) {
@@ -473,12 +644,66 @@ function selectTitleCandidateV3(aiResult = {}, ruleResolution = {}, sourceResolu
   const add = (checkId, message) => failedChecks.push({ checkId, message });
   const sku = sourceSku(sourceResolution, ruleResolution);
   const skuSuffix = expectedSkuSuffix(sku, ruleResolution);
-  const built = buildImmutableSkuTitle(aiResult, sku, skuSuffix);
+  const evidenceIds = suppliedEvidenceIds(promptArtifact);
+  const built = buildImmutableSkuTitle(aiResult, sku, skuSuffix, sourceTitleEvidenceIds(promptArtifact), evidenceIds,
+    promptArtifact);
   const title = built.title;
   const effectiveAiResult = { ...aiResult, finalTitle: title,
     optionalFacts: (aiResult.optionalFacts || []).map(fact => built.removedOptionalFactIds.includes(text(fact.id))
-      ? { ...fact, included: false, omissionReason: 'NO_SPACE' } : fact) };
-  const evidenceIds = suppliedEvidenceIds(promptArtifact);
+      ? { ...fact, included: false,
+        omissionReason: built.removedOptionalFactReasons[text(fact.id)] || 'NO_SPACE' }
+      : built.restoredOptionalFactIds.includes(text(fact.id))
+        ? { ...fact, included: true, omissionReason: 'INCLUDED' }
+        : fact) };
+  const sourceFacts = Array.isArray(promptArtifact?.userPayload?.sourceFactInventory)
+    ? promptArtifact.userPayload.sourceFactInventory : [];
+  const sourceFactDecisions = aiResult.sourceFactDecisions && typeof aiResult.sourceFactDecisions === 'object'
+    ? aiResult.sourceFactDecisions : {};
+  const sourceFactIds = new Set(sourceFacts.map(item => text(item?.id)).filter(Boolean));
+  const sourceFactBlockers = [];
+  for (const fact of sourceFacts) {
+    const id = text(fact?.id);
+    const decision = sourceFactDecisions[id];
+    if (!decision) {
+      add('source-fact-decision-coverage', `Source fact ${id} was not assessed.`);
+      continue;
+    }
+    const disposition = text(decision.disposition).toUpperCase();
+    const cited = (decision.evidenceIds || []).map(text).filter(Boolean);
+    if (!['INCLUDED', 'SAFE_TO_OMIT', 'NOT_APPLICABLE', 'BLOCKING'].includes(disposition)) {
+      add('source-fact-decision-disposition', `Source fact ${id} has invalid disposition ${disposition || '(blank)'}.`);
+    }
+    if (!cited.length || cited.some(evidenceId => !evidenceIds.has(evidenceId))) {
+      add('source-fact-decision-evidence', `Source fact ${id} must cite supplied evidence.`);
+    }
+    if (disposition === 'INCLUDED' && (!text(decision.titleText) ||
+        !factRepresentationIsPresent(title, decision.titleText, ruleResolution))) {
+      add('source-fact-representation',
+        `Included source fact ${id} is absent from the final title using declared wording ${text(decision.titleText) || '(blank)'}.`);
+    }
+    if (disposition === 'BLOCKING') {
+      sourceFactBlockers.push({ code: 'BLOCKING_SOURCE_FACT',
+        detail: text(decision.reason) || `Source fact ${id} is unresolved.`, evidenceIds: cited });
+    }
+  }
+  for (const id of Object.keys(sourceFactDecisions)) {
+    if (!sourceFactIds.has(id)) add('source-fact-decision-coverage', `Unknown source fact decision ${id}.`);
+  }
+  const optionalRanks = (aiResult.optionalFacts || []).map(fact => Number(fact?.buyerValueRank));
+  const reportedBodyCount = Number(aiResult.titleBodyCharacterCount);
+  if (Number.isInteger(reportedBodyCount) && reportedBodyCount !== built.body.length) {
+    contractAdvisories.push({ checkId: 'title-body-character-count',
+      message: `AI reported ${reportedBodyCount} title-body characters; runtime counted ${built.body.length}.` });
+  }
+  const validOptionalRanks = optionalRanks.every(rank => Number.isInteger(rank) && rank > 0);
+  const uniqueOptionalRanks = new Set(optionalRanks).size === optionalRanks.length;
+  if (!validOptionalRanks) {
+    add('optional-fact-rank',
+      'Optional facts require unique positive buyerValueRank values where 1 is the highest buyer value.');
+  } else if (!uniqueOptionalRanks) {
+    contractAdvisories.push({ checkId: 'optional-fact-rank',
+      message: 'Optional facts reused a buyerValueRank; response order was used as the deterministic tie-breaker.' });
+  }
   const eligibleApplications = promptArtifact?.userPayload?.canonicalListingContext?.vehicle?.eligibleApplications || [];
   const applicationIds = new Set();
   for (const application of eligibleApplications) {
@@ -497,7 +722,19 @@ function selectTitleCandidateV3(aiResult = {}, ruleResolution = {}, sourceResolu
       add('sku-placement', `SKU must appear exactly once at the end as ${skuSuffix}.`);
     }
   }
-  const scope = aiResult.selectedApplicationScope || {};
+  let scope = aiResult.selectedApplicationScope || {};
+  const preferredYearScope = text(
+    promptArtifact?.userPayload?.canonicalListingContext?.vehicle?.preferredYearScope
+  );
+  if (preferredYearScope && text(scope.yearRange) !== preferredYearScope &&
+      containsRepresentation(title, preferredYearScope) &&
+      containsRepresentation(title, text(scope.titleText))) {
+    contractAdvisories.push({ checkId: 'selected-scope-metadata',
+      message: `Selected scope metadata reported ${text(scope.yearRange) || '(blank)'}; ` +
+        `the title preserves supported advertised scope ${preferredYearScope}.` });
+    scope = { ...scope, yearRange: preferredYearScope };
+    effectiveAiResult.selectedApplicationScope = scope;
+  }
   const selectedApplicationIds = (scope.applicationIds || []).map(text).filter(Boolean);
   if (applicationIds.size && !selectedApplicationIds.length) {
     add('selected-scope-application', 'Selected scope must reference at least one supplied eligible application.');
@@ -562,8 +799,10 @@ function selectTitleCandidateV3(aiResult = {}, ruleResolution = {}, sourceResolu
   }
   for (const fact of (effectiveAiResult.optionalFacts || []).filter(item => item.included === true)) {
     if (!text(fact.titleText) || !factRepresentationIsPresent(title, fact.titleText, ruleResolution)) {
-      add('optional-fact-representation',
-        `Final title omits included optional fact ${text(fact.detail) || text(fact.id)} using declared title wording ${text(fact.titleText) || '(blank)'}.`);
+      const issue = { checkId: 'optional-fact-representation',
+        message: `Final title omits included optional fact ${text(fact.detail) || text(fact.id)} using declared title wording ${text(fact.titleText) || '(blank)'}.` };
+      if (text(fact.materiality).toUpperCase() === 'BUYER_CRITICAL') failedChecks.push(issue);
+      else contractAdvisories.push(issue);
     }
     for (const id of fact.evidenceIds || []) {
       if (!evidenceIds.has(text(id))) add('optional-fact-evidence',
@@ -599,10 +838,45 @@ function selectTitleCandidateV3(aiResult = {}, ruleResolution = {}, sourceResolu
   if (text(aiResult.titleAction).toUpperCase() === 'RETAIN_EXISTING' && title !== rawExistingTitle) {
     add('retain-existing-mismatch', 'RETAIN_EXISTING finalTitle must exactly equal the existing title.');
   }
+  const genuineBlockers = [...sourceFactBlockers];
+  for (const issue of aiResult.blockingIssues || []) {
+    const validation = blockerEvidenceValidation(issue, evidenceIds, sku);
+    if (validation.valid && isObjectiveLengthBlocker(issue) && title.length <= 80) {
+      contractAdvisories.push({ checkId: 'resolved-length-blocker',
+        message: `AI reported a length blocker, but runtime counted ${title.length} characters.` });
+    } else if (validation.valid) genuineBlockers.push(issue);
+    else add('blocking-issue-evidence', validation.message);
+  }
+  const onlyLengthFailures = failedChecks.length > 0 &&
+    failedChecks.every(check => text(check.checkId) === 'length-80');
+  const onlyLengthBlockers = genuineBlockers.every(isObjectiveLengthBlocker);
+  const existingSkuValid = Boolean(sku && existingTitle && skuOccurrences(existingTitle, sku) === 1 &&
+    existingTitle.endsWith(skuSuffix) && (skuSuffix.startsWith('#') || !existingTitle.endsWith(`#${sku}`)));
+  const existingTermsValid = configuredNeverIntroduce(ruleResolution)
+    .every(term => !containsTerm(existingTitle, term));
+  if (title.length > 80 && onlyLengthFailures && onlyLengthBlockers && existingTitle.length <= 80 &&
+      existingSkuValid && existingTermsValid) {
+    const fallbackEvaluation = { level: 'EXISTING_TITLE_LENGTH_FALLBACK', title: existingTitle,
+      aiCharacterCount: null, runtimeCharacterCount: existingTitle.length, failedChecks: [], valid: true };
+    return {
+      status: 'selected', selectedLevel: fallbackEvaluation.level, selectedTitle: existingTitle,
+      generatedTitle: existingTitle, runtimeCharacterCount: existingTitle.length,
+      candidateEvaluations: [{ level: 'FINAL', title, aiCharacterCount: Number(aiResult.characterCount),
+        runtimeCharacterCount: title.length, failedChecks: uniqueChecks(failedChecks), valid: false },
+      fallbackEvaluation],
+      reviewDraft: existingTitle, failedChecks: [],
+      advisories: [...contractAdvisories, ...preservation.advisories, { checkId: 'existing-title-length-fallback',
+        message: 'Retained the mechanically compliant existing title because the AI rewrite could not fit within 80 characters.' }],
+      normalizedOmissions: preservation.normalizedOmissions,
+      restoredOptionalFactIds: built.restoredOptionalFactIds,
+      removedOptionalFactIds: built.removedOptionalFactIds,
+      removedOptionalFactReasons: built.removedOptionalFactReasons,
+      genuineBlockingIssues: []
+    };
+  }
   const evaluation = { level: 'FINAL', title, aiCharacterCount: Number(aiResult.characterCount),
     runtimeCharacterCount: title.length, failedChecks, valid: failedChecks.length === 0 };
-  const blockers = aiResult.blockingIssues || [];
-  const aiNeedsReview = text(aiResult.finalDisposition).toUpperCase() === 'NEEDS_REVIEW' || blockers.length > 0;
+  const aiNeedsReview = genuineBlockers.length > 0;
   return {
     status: evaluation.valid && !aiNeedsReview ? 'selected' : 'needs-review',
     selectedLevel: evaluation.valid ? 'FINAL' : null,
@@ -614,8 +888,10 @@ function selectTitleCandidateV3(aiResult = {}, ruleResolution = {}, sourceResolu
     failedChecks: uniqueChecks(failedChecks),
     advisories: [...contractAdvisories, ...preservation.advisories],
     normalizedOmissions: preservation.normalizedOmissions,
+    restoredOptionalFactIds: built.restoredOptionalFactIds,
     removedOptionalFactIds: built.removedOptionalFactIds,
-    genuineBlockingIssues: blockers
+    removedOptionalFactReasons: built.removedOptionalFactReasons,
+    genuineBlockingIssues: genuineBlockers
   };
 }
 

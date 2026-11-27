@@ -13,6 +13,31 @@ function wholePhrase(value, phrase) {
   return Boolean(needle && haystack.includes(` ${needle} `));
 }
 
+function looseAlphaNumericPhrase(value, phrase) {
+  const compact = text(phrase).replace(/[^A-Za-z0-9]/g, '');
+  if (!compact) return false;
+  const pattern = [...compact].map(character => character.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+    .join('[^A-Za-z0-9]*');
+  return new RegExp(`(^|[^A-Za-z0-9])${pattern}(?=$|[^A-Za-z0-9])`, 'i').test(text(value));
+}
+
+function inventoryDisplayValue(value) {
+  const tokens = text(value).split(/\s+/).filter(Boolean);
+  return tokens.length > 1 && key(tokens.at(-1)) === 'truck' ? tokens.slice(0, -1).join(' ') : '';
+}
+
+function identityPhrase(value, phrase) {
+  return wholePhrase(value, phrase) || looseAlphaNumericPhrase(value, phrase) ||
+    Boolean(inventoryDisplayValue(phrase) && wholePhrase(value, inventoryDisplayValue(phrase)));
+}
+
+function modelIdentityPhrase(value, make, model) {
+  const modelValue = text(model);
+  if (!/^\d{1,2}$/.test(modelValue)) return identityPhrase(value, modelValue);
+  const makes = [...new Set([text(make), inventoryDisplayValue(make)].filter(Boolean))];
+  return makes.some(candidate => wholePhrase(value, `${candidate} ${modelValue}`));
+}
+
 function normalizedYearGroups(value) {
   return [...text(value).matchAll(/\b((?:19|20)\d{2})(?:\s*-\s*((?:19|20)\d{2}))?\b/g)]
     .map(match => match[2] ? `${match[1]}-${match[2]}` : match[1]);
@@ -22,6 +47,16 @@ function sameYearGroups(left, right) {
   const a = normalizedYearGroups(Array.isArray(left) ? left.join(' ') : left);
   const b = normalizedYearGroups(Array.isArray(right) ? right.join(' ') : right);
   return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
+function yearScopeContains(container, contained) {
+  const expand = value => new Set(normalizedYearGroups(value).flatMap(group => {
+    const [start, end = start] = group.split('-').map(Number);
+    return Array.from({ length: end - start + 1 }, (_, index) => start + index);
+  }));
+  const outer = expand(container);
+  const inner = expand(contained);
+  return inner.size > 0 && [...inner].every(year => outer.has(year));
 }
 
 function selectedApplications(vehicle, selectedIds) {
@@ -49,6 +84,12 @@ function advertisedApplications(scope, applications, currentTitle, finalTitle, r
   });
   if (!matching.length || !coversYearScope(scope?.yearRange, matching)) {
     return { applications, excluded: [], titleMatch: false };
+  }
+  const exactModelProduct = matching.filter(application =>
+    wholePhrase(applicationEvidence(application), `${model} ${text(scope?.productIdentity)}`));
+  if (exactModelProduct.length && coversYearScope(scope?.yearRange, exactModelProduct)) {
+    return { applications: exactModelProduct,
+      excluded: applications.filter(application => !exactModelProduct.includes(application)), titleMatch: false };
   }
   return { applications: matching, excluded: applications.filter(application => !matching.includes(application)),
     titleMatch: false };
@@ -219,8 +260,13 @@ function validateV3Preservation({ aiResult = {}, promptArtifact = {}, ruleResolu
   const authoritativeMake = text(promptArtifact?.userPayload?.resolvedListing?.authoritativeValues?.brandMake?.value);
   if (authoritativeMake && !hasConfiguredRepresentation(finalTitle, authoritativeMake, ruleResolution)) {
     const selectedMakeSupported = Boolean(text(scope.make)) && applications.some(application =>
-      wholePhrase(applicationEvidence(application), scope.make));
-    if (selectedMakeSupported && hasConfiguredRepresentation(finalTitle, scope.make, ruleResolution)) {
+      identityPhrase(applicationEvidence(application), scope.make));
+    const supportedDisplayMake = inventoryDisplayValue(authoritativeMake);
+    const displayMakeSupported = supportedDisplayMake && wholePhrase(finalTitle, supportedDisplayMake) &&
+      (!applications.length || applications.some(application =>
+        wholePhrase(applicationEvidence(application), supportedDisplayMake)));
+    if ((selectedMakeSupported && (hasConfiguredRepresentation(finalTitle, scope.make, ruleResolution) ||
+        identityPhrase(finalTitle, scope.make))) || displayMakeSupported) {
       advisories.push({ checkId: 'authoritative-make-conflict',
         message: `Selected application supports ${text(scope.make)} while structured make ${authoritativeMake} conflicts.` });
     } else {
@@ -255,9 +301,22 @@ function validateV3Preservation({ aiResult = {}, promptArtifact = {}, ruleResolu
     addViolation('selected-scope-application-coverage',
       'Selected application IDs do not continuously support the preferred advertised year scope.');
   }
+  const advertisedMake = text(vehicle.advertisedMakeHint);
+  const advertisedModel = text(vehicle.advertisedModelHint);
+  if (advertisedMake && text(scope.make) &&
+      !hasConfiguredRepresentation(scope.make, advertisedMake, ruleResolution)) {
+    addViolation('advertised-make-preservation',
+      `Selected make ${text(scope.make)} replaces advertised source make ${advertisedMake}.`);
+  }
+  if (advertisedModel && text(scope.model) &&
+      !identityPhrase(scope.model, advertisedModel) && !identityPhrase(advertisedModel, scope.model) &&
+      !hasConfiguredRepresentation(scope.model, advertisedModel, ruleResolution)) {
+    addViolation('advertised-model-preservation',
+      `Selected model ${text(scope.model)} replaces advertised source model ${advertisedModel}.`);
+  }
   const applicationsWithEvidence = applications.filter(application => applicationEvidence(application));
   const modelMismatches = text(scope.model) ? applicationsWithEvidence.filter(application =>
-    !wholePhrase(applicationEvidence(application), scope.model)) : [];
+    !modelIdentityPhrase(applicationEvidence(application), scope.make, scope.model)) : [];
   if (modelMismatches.length) {
     const issue = { checkId: 'selected-model-application',
       message: `Selected model ${text(scope.model)} is not supported by every cited application row.` };
@@ -265,7 +324,7 @@ function validateV3Preservation({ aiResult = {}, promptArtifact = {}, ruleResolu
     else addViolation(issue.checkId, issue.message);
   }
   const makeMismatches = text(scope.make) ? applicationsWithEvidence.filter(application =>
-    !wholePhrase(applicationEvidence(application), scope.make)) : [];
+    !identityPhrase(applicationEvidence(application), scope.make)) : [];
   if (makeMismatches.length) {
     if (advertised.titleMatch) {
       advisories.push({ checkId: 'selected-make-application',
@@ -337,11 +396,20 @@ function validateV3Preservation({ aiResult = {}, promptArtifact = {}, ruleResolu
     .replace(/\btraction\b/g, 'trac').replace(/\bcontrol\b/g, 'ctrl')
     .replace(/\bthrough\b/g, 'thru').replace(/[-–]/g, ' ');
   const exclusions = clause => fitmentFacts(clause.evidence).exclusions.map(compactFitment);
+  const declaredCriticalFacts = [
+    ...(aiResult.requiredFacts || []),
+    ...(aiResult.optionalFacts || []).filter(fact => fact?.included === true &&
+      text(fact?.materiality).toUpperCase() === 'BUYER_CRITICAL')
+  ];
   for (const exclusion of new Set(clauses.length ? exclusions(clauses[0]) : [])) {
     if (clauses.every(row => exclusions(row).includes(exclusion)) &&
         !wholePhrase(compactFitment(finalTitle), exclusion)) {
-      addViolation('missing-shared-exclusion',
-        `Every selected clause specifies "${exclusion}". Preserve the exclusion in the advertised fitment.`);
+      const declaredCritical = declaredCriticalFacts.some(fact =>
+        wholePhrase(compactFitment(`${text(fact?.fact)} ${text(fact?.detail)} ${text(fact?.titleText)}`), exclusion));
+      const issue = { checkId: 'missing-shared-exclusion',
+        message: `Every selected clause specifies "${exclusion}". Preserve the exclusion when it materially controls buyer compatibility.` };
+      if (declaredCritical) addViolation(issue.checkId, issue.message);
+      else advisories.push(issue);
     }
   }
   // A narrower year with an explicit threshold can remain in compatibility data.

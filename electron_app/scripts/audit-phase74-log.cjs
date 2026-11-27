@@ -1,56 +1,71 @@
-// Offline replay of saved model decisions. No API calls or Airtable writes.
+// Offline replay of saved V3 model decisions through the active production selector. No API or Airtable writes.
 const fs = require('node:fs');
-const { assembleTitleFromConfiguredSegments } = require('../src/services/titleOptimizationTitleAssemblyService');
-const { validateMechanicalTitle } = require('../src/services/titleOptimizationAiDecisionService');
-const { validateTitleRuleContract } = require('../src/services/titleOptimizationRuleContractService');
+const { selectTitleCandidate } = require('../src/services/titleOptimizationCandidateSelectionService');
+const { decideAiTitle } = require('../src/services/titleOptimizationAiDecisionService');
 
-const path = process.argv[2];
-if (!path) throw new Error('Usage: node scripts/audit-phase74-log.cjs <run.jsonl>');
-const attempts = new Map();
-const records = [];
-for (const [index, line] of fs.readFileSync(path, 'utf8').split(/\r?\n/).entries()) {
-  if (!line.trim()) continue;
-  let event;
-  try { event = JSON.parse(line); } catch { throw new Error(`Invalid JSONL at line ${index + 1}`); }
-  if (event.event === 'request') attempts.set(event.attemptId, event);
-  if (event.event !== 'response') continue;
-  const request = attempts.get(event.attemptId);
-  if (!request) throw new Error(`Missing request for ${event.attemptId}`);
-  const payload = JSON.parse(request.requestBody.messages.find(item => item.role === 'user').content);
-  const ai = JSON.parse(event.responseBody.choices[0].message.content);
-  const policy = payload.titlePolicy;
-  const authoritative = payload.resolvedListing.authoritativeValues || {};
-  const value = field => {
-    const candidate = authoritative[field];
-    return typeof candidate === 'object' && candidate !== null ? candidate.value : candidate;
-  };
-  const source = { normalized: { fields: { existingTitle: { value: payload.existingTitle.currentTitle } } },
-    resolved: { fields: { sku: { resolvedValue: value('sku') } } } };
-  const rules = {
-    titleStructure: { selected: policy.selectedTitleStructure },
-    listingContext: { ipnPrefix: request.ipn.split(/[-.]/)[0], sku: value('sku') },
-    restrictedTerms: { rules: Object.values(policy.restrictedTerms?.groups || {}).flat() },
-    terminologyRules: policy.terminologyRules || [],
-    categoryRules: policy.categoryRules || [], deterministicTitlePart: policy.deterministicTitlePart
-  };
-  const assembled = assembleTitleFromConfiguredSegments(ai, rules, source);
-  const mechanical = validateMechanicalTitle({ sourceResolution: source, ruleResolution: rules,
-    promptArtifact: { userPayload: payload }, candidateTitle: assembled.generatedTitle,
-    vehicleDecision: ai.vehicleDecision });
-  const contract = validateTitleRuleContract({ aiResult: assembled, sourceResolution: source,
-    ruleResolution: rules, promptArtifact: { userPayload: payload }, candidateTitle: mechanical.validatedTitle });
-  const blockers = [
-    ...(ai.blockingIssues || []).map(item => item.reasonCode),
-    ...Object.values(ai.explicitQualifierDecisions || {}).filter(item => item.disposition === 'BLOCKING').map(() => 'AI_QUALIFIER'),
-    ...(ai.materialRestrictions || []).filter(item => item.disposition === 'BLOCKING').map(() => 'AI_MATERIAL'),
-    ...mechanical.violations.map(item => item.checkId), ...contract.violations.map(item => item.checkId)
-  ];
-  records.push({ recordId: event.recordId, ipn: event.ipn, title: mechanical.validatedTitle,
-    characters: mechanical.validatedTitle.length, blockers: [...new Set(blockers)],
-    aiDisposition: ai.finalDisposition, repairs: assembled.titleStructureAssembly });
+function text(value) { return value == null ? '' : String(value).replace(/\s+/g, ' ').trim(); }
+
+function replayEvents(events = []) {
+  const attempts = new Map();
+  const records = [];
+  for (const event of events) {
+    if (event.event === 'request') attempts.set(event.attemptId, event);
+    if (event.event !== 'response') continue;
+    const request = attempts.get(event.attemptId);
+    if (!request) throw new Error(`Missing request for ${event.attemptId}`);
+    const payload = JSON.parse(request.requestBody.messages.find(item => item.role === 'user').content);
+    const ai = JSON.parse(event.responseBody.choices[0].message.content);
+    const authoritative = payload.resolvedListing?.authoritativeValues || {};
+    const value = field => authoritative[field] && typeof authoritative[field] === 'object'
+      ? authoritative[field].value : authoritative[field];
+    const source = { normalized: { fields: { existingTitle: { value: payload.existingTitle?.currentTitle || '' } } },
+      resolved: { fields: { sku: { resolvedValue: value('sku') } } } };
+    const policy = payload.titlePolicy || {};
+    const rules = { listingContext: { ipnPrefix: text(request.ipn).split(/[-.]/)[0], sku: value('sku') },
+      restrictedTerms: { rules: Object.values(policy.restrictedTerms?.groups || {}).flat() },
+      terminologyRules: policy.terminologyRules || [], categoryRules: policy.categoryRules || [],
+      deterministicTitlePart: policy.deterministicTitlePart,
+      titleStructure: { selected: policy.selectedTitleStructure } };
+    const promptArtifact = { userPayload: payload };
+    const selection = selectTitleCandidate(ai, rules, source, promptArtifact);
+    const resolvedLengthOnlyReview = selection.status === 'selected' &&
+      text(ai.finalDisposition).toUpperCase() === 'NEEDS_REVIEW' &&
+      !(selection.genuineBlockingIssues || []).length;
+    const effectiveAi = resolvedLengthOnlyReview
+      ? { ...ai, finalDisposition: 'COMPLETED', blockingIssues: [], titleReviewStatus: 'Completed' } : ai;
+    const violations = selection.status === 'selected' ? [] : (selection.failedChecks || []).map(item => ({
+      checkId: item.checkId || 'title-candidate-contract', status: 'RETAIN_EXISTING_REQUIRED',
+      message: item.message || 'No valid title candidate was returned.' }));
+    const validation = { outcome: violations.length ? 'RETAIN_EXISTING_REQUIRED' : 'PASS',
+      validatedTitle: selection.selectedTitle || selection.reviewDraft || selection.generatedTitle || '',
+      violations, warnings: [], checks: selection.candidateEvaluations || [] };
+    const decision = decideAiTitle({ validationResult: validation, aiResult: effectiveAi, promptArtifact });
+    records.push({ recordId: event.recordId, ipn: event.ipn, title: validation.validatedTitle,
+      characters: validation.validatedTitle.length, status: decision.reviewRequired ? 'NEEDS_REVIEW' : 'COMPLETED',
+      blockers: [...new Set([...(selection.failedChecks || []).map(item => item.checkId),
+        ...(selection.genuineBlockingIssues || []).map(item => item.code || item.reasonCode)].filter(Boolean))],
+      advisories: (selection.advisories || []).map(item => item.checkId), aiDisposition: ai.finalDisposition });
+  }
+  const blockerCounts = {};
+  for (const record of records) for (const blocker of record.blockers) {
+    blockerCounts[blocker] = (blockerCounts[blocker] || 0) + 1;
+  }
+  return { mode: 'offline-active-v3-replay', records: records.length,
+    passing: records.filter(item => item.status === 'COMPLETED').length,
+    needsReview: records.filter(item => item.status === 'NEEDS_REVIEW').length,
+    blockerCounts, failures: records.filter(item => item.status === 'NEEDS_REVIEW'), results: records };
 }
-const counts = {};
-for (const record of records) for (const blocker of record.blockers) counts[blocker] = (counts[blocker] || 0) + 1;
-console.log(JSON.stringify({ mode: 'offline-saved-response-replay', records: records.length,
-  passing: records.filter(item => !item.blockers.length && item.aiDisposition === 'COMPLETED').length,
-  blockerCounts: counts, failures: records.filter(item => item.blockers.length) }, null, 2));
+
+function readEvents(path) {
+  return fs.readFileSync(path, 'utf8').split(/\r?\n/).filter(line => line.trim()).map((line, index) => {
+    try { return JSON.parse(line); } catch { throw new Error(`Invalid JSONL at line ${index + 1}`); }
+  });
+}
+
+if (require.main === module) {
+  const path = process.argv[2];
+  if (!path) throw new Error('Usage: node scripts/audit-phase74-log.cjs <run.jsonl>');
+  console.log(JSON.stringify(replayEvents(readEvents(path)), null, 2));
+}
+
+module.exports = { replayEvents, readEvents };

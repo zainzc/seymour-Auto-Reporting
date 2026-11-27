@@ -45,6 +45,24 @@ function resolvedField(listingResolution, key, conflicts) {
   };
 }
 
+function advertisedMakeHint(existingTitle, advertisedModel) {
+  const title = text(existingTitle);
+  const model = text(advertisedModel);
+  if (!title || !model) return '';
+  const modelIndex = title.toLocaleLowerCase('en-US').indexOf(model.toLocaleLowerCase('en-US'));
+  if (modelIndex < 0) return '';
+  const prefix = title.slice(0, modelIndex).trim();
+  const year = [...prefix.matchAll(/\b(?:19|20)\d{2}(?:\s*-\s*(?:19|20)\d{2})?\b/g)].at(-1);
+  if (!year) return '';
+  const candidate = text(prefix.slice((year.index || 0) + year[0].length))
+    .replace(/^fits\s+/i, '');
+  if (!candidate || candidate.split(/\s+/).length > 3 ||
+      /\b(?:engine|transmission|module|switch|mirror|light|lamp|visor|motor|pump|door|seat|belt|wiper)\b/i.test(candidate)) {
+    return '';
+  }
+  return candidate;
+}
+
 function buildCanonicalListingContext({ listingResolution = {}, ruleResolution = {},
   titleFitmentCandidates = {} } = {}) {
   const conflicts = Array.isArray(listingResolution?.resolved?.conflicts)
@@ -54,6 +72,9 @@ function buildCanonicalListingContext({ listingResolution = {}, ruleResolution =
   const advertisedYear = text(titleFitmentCandidates?.advertisedYearScope?.yearRange);
   const advertisedScopes = titleFitmentCandidates?.advertisedYearScope?.ranges || [];
   const advertisedModel = text(titleFitmentCandidates?.advertisedApplicationHint?.modelText);
+  const existingTitle = text(listingResolution?.normalized?.fields?.existingTitle?.value ||
+    listingResolution?.resolved?.fields?.title?.resolvedValue);
+  const advertisedMake = advertisedMakeHint(existingTitle, advertisedModel);
   const eligible = titleFitmentCandidates?.eligibleCandidates || [];
   const yearRange = advertisedYear || (advertisedScopes.length ? null : fields.year.value);
   const candidateYearScopes = eligible.map(item => yearScope(item?.startYear, item?.endYear)).filter(Boolean);
@@ -74,8 +95,7 @@ function buildCanonicalListingContext({ listingResolution = {}, ruleResolution =
       vehicleIdentityIsAtomic: true,
       widerCompatibilityDoesNotAuthorizeWidening: true
     },
-    existingTitle: text(listingResolution?.normalized?.fields?.existingTitle?.value ||
-      listingResolution?.resolved?.fields?.title?.resolvedValue) || null,
+    existingTitle: existingTitle || null,
     vehicle: {
       advertisedYearScopes: advertisedScopes,
       requiresApplicationResolution: titleFitmentCandidates?.advertisedYearScope?.requiresApplicationResolution === true,
@@ -86,6 +106,7 @@ function buildCanonicalListingContext({ listingResolution = {}, ruleResolution =
         source: text(titleFitmentCandidates?.advertisedYearScope?.source) || null
       },
       advertisedModelHint: advertisedModel || null,
+      advertisedMakeHint: advertisedMake || null,
       sourceFields: {
         year: yearRange || null,
         make: fields.brandMake.value,

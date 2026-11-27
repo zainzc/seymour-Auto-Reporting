@@ -385,6 +385,7 @@ async function runTitleOptimizationRuntime({ listing = {}, options = {}, depende
     const response = await dependencies.executeAi({ promptArtifact: { ...artifact, userPayload: { ...artifact.userPayload,
       runtimeBudgetContext: {
         requiredSkuSuffix: suffix || null,
+        maximumTitleBodyCharacters: suffix ? 80 - suffix.length - 1 : null,
         previousTitleCharactersAfterSku: previousNormalized?.length ?? null
       }
     } }, listing, options });

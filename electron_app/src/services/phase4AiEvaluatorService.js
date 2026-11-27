@@ -263,7 +263,7 @@ function phase74TitleCandidateResponseFormatV3() {
   return { type: 'json_schema', json_schema: { name: 'phase74_single_title_v3', strict: true, schema: {
     type: 'object', additionalProperties: false,
     required: ['titleCandidateContractVersion', 'titleAction', 'selectedApplicationScope', 'requiredFacts',
-      'optionalFacts', 'restrictedTermDecisions', 'titleBody', 'generatedDescription',
+      'optionalFacts', 'restrictedTermDecisions', 'titleBody', 'titleBodyCharacterCount', 'generatedDescription',
       'shortDescription', 'reasoningSummary', 'finalDisposition', 'blockingIssues', 'titleReviewReason',
       'titleReviewNotes'],
     properties: {
@@ -286,10 +286,10 @@ function phase74TitleCandidateResponseFormatV3() {
         required: ['id', 'detail', 'titleText', 'evidenceIds', 'buyerValueRank', 'included',
           'materiality', 'omissionReason', 'removalClass'], properties: {
           id: { type: 'string' }, detail: { type: 'string' }, titleText: { type: 'string' },
-          evidenceIds: stringArray, buyerValueRank: { type: 'integer' }, included: { type: 'boolean' },
+          evidenceIds: stringArray, buyerValueRank: { type: 'integer', minimum: 1 }, included: { type: 'boolean' },
           materiality: { type: 'string', enum: ['BUYER_CRITICAL', 'USEFUL_OPTIONAL', 'NONMATERIAL'] },
           omissionReason: { type: 'string', enum: ['INCLUDED', 'NO_SPACE', 'REDUNDANT', 'UNSUPPORTED',
-            'CONTRADICTED', 'NOT_APPLICABLE', 'LOWER_BUYER_VALUE'] },
+            'CONTRADICTED', 'NOT_APPLICABLE', 'SAFE_IN_FITMENT', 'LOWER_BUYER_VALUE'] },
           removalClass: { type: 'string', enum: ['SYNONYM', 'DUPLICATE', 'FILLER', 'MPN', 'DESCRIPTOR', 'OTHER'] }
         } } },
       restrictedTermDecisions: { type: 'array', items: { type: 'object', additionalProperties: false,
@@ -298,12 +298,13 @@ function phase74TitleCandidateResponseFormatV3() {
           evidenceVerified: { type: 'boolean' }, evidenceIds: stringArray
         } } },
       titleBody: { type: 'string', minLength: 1 },
+      titleBodyCharacterCount: { type: 'integer', minimum: 1 },
       generatedDescription: { type: 'string' }, shortDescription: { type: 'string' },
       reasoningSummary: { type: 'string' },
       finalDisposition: { type: 'string', enum: ['COMPLETED', 'NEEDS_REVIEW'] },
       blockingIssues: { type: 'array', items: { type: 'object', additionalProperties: false,
         required: ['code', 'detail', 'evidenceIds'], properties: {
-          code: { type: 'string' }, detail: { type: 'string' }, evidenceIds: stringArray
+          code: { type: 'string', minLength: 1 }, detail: { type: 'string', minLength: 1 }, evidenceIds: stringArray
         } } },
       titleReviewReason: { type: 'string' }, titleReviewNotes: { type: 'string' }
     }
@@ -574,7 +575,6 @@ class Phase4AiEvaluatorService {
         }
       ]
     };
-
     const response = await retryWithBackoff(
       async () =>
         this.client.post('/responses', requestBody, {
@@ -2567,6 +2567,26 @@ class Phase4AiEvaluatorService {
         { role: 'user', content: JSON.stringify(promptArtifact.userPayload || {}) }
       ]
     };
+    if (contractVersion === 3) {
+      const sourceFacts = Array.isArray(promptArtifact?.userPayload?.sourceFactInventory)
+        ? promptArtifact.userPayload.sourceFactInventory : [];
+      const schema = requestBody.response_format.json_schema.schema;
+      schema.required.push('sourceFactDecisions');
+      schema.properties.sourceFactDecisions = {
+        type: 'object', additionalProperties: false,
+        required: sourceFacts.map(item => normalizeText(item?.id)).filter(Boolean),
+        properties: Object.fromEntries(sourceFacts.map(item => normalizeText(item?.id)).filter(Boolean).map(id => [id, {
+          type: 'object', additionalProperties: false,
+          required: ['disposition', 'titleText', 'evidenceIds', 'reason'],
+          properties: {
+            disposition: { type: 'string', enum: ['INCLUDED', 'SAFE_TO_OMIT', 'NOT_APPLICABLE', 'BLOCKING'] },
+            titleText: { type: 'string' },
+            evidenceIds: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+            reason: { type: 'string', minLength: 1 }
+          }
+        }]))
+      };
+    }
     if (this.promptCacheEnabled && this.promptCacheKey) requestBody.prompt_cache_key = this.promptCacheKey;
     const post = async () => this.postPhase74Logged('title-generation', listing, requestBody);
     let response;
@@ -2595,7 +2615,15 @@ class Phase4AiEvaluatorService {
     const blockers = Array.isArray(parsed.blockingIssues) ? parsed.blockingIssues.map(item => ({
       code: normalizeText(item?.code), detail: normalizeText(item?.detail), evidenceIds: normalizeTextArray(item?.evidenceIds)
     })) : [];
-    const disposition = normalizeText(parsed.finalDisposition).toUpperCase();
+    for (const [id, decision] of Object.entries(parsed.sourceFactDecisions || {})) {
+      if (normalizeText(decision?.disposition).toUpperCase() !== 'BLOCKING') continue;
+      const detail = normalizeText(decision?.reason) || `Source fact ${normalizeText(id)} is unresolved.`;
+      if (!blockers.some(item => item.code === 'BLOCKING_SOURCE_FACT' && item.detail === detail)) {
+        blockers.push({ code: 'BLOCKING_SOURCE_FACT', detail,
+          evidenceIds: normalizeTextArray(decision?.evidenceIds) });
+      }
+    }
+    const disposition = blockers.length ? 'NEEDS_REVIEW' : normalizeText(parsed.finalDisposition).toUpperCase();
     if ((disposition === 'COMPLETED' && blockers.length) || (disposition === 'NEEDS_REVIEW' && !blockers.length)) {
       throw new Error('AI candidate disposition and blocking issues are inconsistent.');
     }
@@ -2624,6 +2652,14 @@ class Phase4AiEvaluatorService {
         included: item?.included === true, materiality: normalizeText(item?.materiality).toUpperCase(),
         omissionReason: normalizeText(item?.omissionReason).toUpperCase(),
         removalClass: normalizeText(item?.removalClass).toUpperCase() || 'OTHER' })),
+      sourceFactDecisions: Object.fromEntries(Object.entries(parsed.sourceFactDecisions || {}).map(([id, decision]) => [
+        normalizeText(id), {
+          disposition: normalizeText(decision?.disposition).toUpperCase(),
+          titleText: normalizeText(decision?.titleText),
+          evidenceIds: normalizeTextArray(decision?.evidenceIds),
+          reason: normalizeText(decision?.reason)
+        }
+      ])),
       titleCandidates: (parsed.titleCandidates || []).map(item => ({ ...item, level: normalizeText(item.level).toUpperCase(),
         title: normalizeText(item.title), characterCount: Number(item.characterCount),
         selectedApplicationId: normalizeText(item.selectedApplicationId),
@@ -2635,6 +2671,7 @@ class Phase4AiEvaluatorService {
         includedOptionalFactIds: normalizeTextArray(item.includedOptionalFactIds),
         restrictedTermDecisionIds: normalizeTextArray(item.restrictedTermDecisionIds) })),
       titleBody: typeof parsed.titleBody === 'string' ? normalizeText(parsed.titleBody) : '',
+      titleBodyCharacterCount: Number(parsed.titleBodyCharacterCount),
       finalTitle: typeof parsed.finalTitle === 'string' ? parsed.finalTitle : '',
       generatedDescription: normalizeText(parsed.generatedDescription), shortDescription: normalizeText(parsed.shortDescription),
       reasoningSummary: normalizeText(parsed.reasoningSummary), finalDisposition: disposition,

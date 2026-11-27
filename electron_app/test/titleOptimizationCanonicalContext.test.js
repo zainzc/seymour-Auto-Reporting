@@ -34,6 +34,7 @@ test('canonical context preserves supported advertised scope and keeps vehicle a
   assert.deepEqual(context.vehicle.eligibleApplicationIds, ['title-fitment-001']);
   assert.deepEqual(context.vehicle.allowedYearScopes, ['2015', '2014-2017']);
   assert.equal(context.vehicle.preferredYearScope, '2015');
+  assert.equal(context.vehicle.advertisedMakeHint, 'Mazda');
   assert.equal(context.product.part.value, 'Tail Light');
   assert.equal(context.sku.value, '1588507');
   assert.deepEqual(context.applicableRuleIds, {

@@ -37,6 +37,39 @@ test('preserves a supported preferred advertised year scope', () => {
   assert.equal(result.violations.some(item => item.checkId === 'advertised-scope-preservation'), true);
 });
 
+test('does not widen an advertised year scope merely because broader compatibility is supported', () => {
+  const result = validate({ finalTitle: '2005-2006 Saab 9-3 BCM 1535640',
+    selectedApplicationScope: { yearRange: '2005-2006', model: '9-3', productIdentity: 'BCM',
+      applicationIds: ['app-2005-2006'] }, optionalFacts: [] },
+  { preferredYearScope: '2005', advertisedModelHint: '9-3', eligibleApplications: [
+    { id: 'app-2005-2006', startYear: 2005, endYear: 2006, evidence: '2005-2006 Saab 9-3 BCM' }
+  ] });
+  assert.equal(result.violations.some(item => item.checkId === 'advertised-scope-preservation'), true);
+});
+
+test('does not replace the advertised source model with another compatible model', () => {
+  const result = validate({ finalTitle: '2006-2013 Volvo C70 Rear View Mirror 1605450',
+    selectedApplicationScope: { yearRange: '2006-2013', make: 'Volvo', model: 'C70',
+      productIdentity: 'Rear View Mirror', applicationIds: ['c70'] }, optionalFacts: [] },
+  { preferredYearScope: '2006-2013', advertisedMakeHint: 'Volvo', advertisedModelHint: 'V50',
+    eligibleApplications: [
+      { id: 'v50', startYear: 2006, endYear: 2011, evidence: '2006-2011 Volvo V50 rear view mirror' },
+      { id: 'c70', startYear: 2006, endYear: 2013, evidence: '2006-2013 Volvo C70 rear view mirror' }
+    ] });
+  assert.equal(result.violations.some(item => item.checkId === 'advertised-model-preservation'), true);
+});
+
+test('does not replace an advertised source make when the model token happens to match', () => {
+  const result = validate({ finalTitle: '2006 Ford Truck E250 Windshield Wiper Arm 1600978',
+    selectedApplicationScope: { yearRange: '2006', make: 'Ford Truck', model: 'E250',
+      productIdentity: 'Windshield Wiper Arm', applicationIds: ['ford'] }, optionalFacts: [] },
+  { preferredYearScope: '2006', advertisedMakeHint: 'Mercedes', advertisedModelHint: 'E250',
+    eligibleApplications: [
+      { id: 'ford', startYear: 2006, endYear: 2006, evidence: '2006 Ford Truck E250 windshield wiper arm' }
+    ] });
+  assert.equal(result.violations.some(item => item.checkId === 'advertised-make-preservation'), true);
+});
+
 test('allows advertised-scope narrowing when excluded years describe a different product', () => {
   const result = validate({ finalTitle: '2006 Chrysler Sebring Body Control Module BCM 1292097',
     selectedApplicationScope: { yearRange: '2006', model: 'Sebring',
@@ -50,7 +83,7 @@ test('allows advertised-scope narrowing when excluded years describe a different
       evidence: '2003-2006 Dodge Stratus Body Control Module BCM under dash' }
   ] });
   assert.equal(result.violations.some(item => item.checkId === 'advertised-scope-preservation'), false);
-  assert.equal(result.violations.some(item => item.checkId === 'selected-scope-application-coverage'), false);
+  assert.equal(result.violations.some(item => item.checkId === 'partial-scope-fact'), false);
 });
 
 test('supports an exact representation of nonconsecutive advertised years', () => {
@@ -195,6 +228,26 @@ test('uses an exact rewritten advertised application instead of conflicting scop
   assert.equal(result.advisories.some(item => item.checkId === 'unrelated-selected-application'), true);
 });
 
+test('prefers the minimum exact model-product application set over a cited model variant', () => {
+  const result = validateV3Preservation({ aiResult: {
+    titleAction: 'REWRITE', finalTitle: '2002-2009 Chevrolet Trailblazer Driver Left Tail Light 1622347',
+    selectedApplicationScope: { yearRange: '2002-2009', make: 'Chevrolet', model: 'Trailblazer',
+      productIdentity: 'Tail Light', applicationIds: ['base', 'ext'] },
+    requiredFacts: [{ id: 'year', fact: 'Advertised year range', titleText: '2002-2009', evidenceIds: [] }],
+    optionalFacts: []
+  }, promptArtifact: { userPayload: {
+    existingTitle: { currentTitle: '2002-2009 Chevrolet Trailblazer Driver Left Tail Light 1622347' },
+    canonicalListingContext: { vehicle: { preferredYearScope: '2002-2009', eligibleApplications: [
+      { id: 'base', startYear: 2002, endYear: 2009,
+        evidence: '2002-2009 Chevrolet Trailblazer tail light left side' },
+      { id: 'ext', startYear: 2002, endYear: 2006,
+        evidence: '2002-2006 Chevrolet Trailblazer EXT tail light left side' }
+    ] } }, resolvedListing: { categoryPriorityEvidenceSources: [] }
+  } } });
+  assert.equal(result.violations.some(item => item.checkId === 'partial-scope-fact'), false);
+  assert.equal(result.advisories.some(item => item.checkId === 'unrelated-selected-application'), true);
+});
+
 test('rejects only an explicit NO_SPACE omission whose concise text clearly fits', () => {
   const result = validate({ finalTitle: '2013 Nissan Versa ECU 1.6L Automatic 1617704',
     selectedApplicationScope: { yearRange: '2013', applicationIds: [] },
@@ -227,7 +280,7 @@ test('keeps a nonmaterial verified MPN omission advisory', () => {
   assert.equal(result.advisories.some(item => item.checkId === 'inconsistent-no-space'), true);
 });
 
-test('requires the resolved authoritative make unless configuration supplies an equivalent', () => {
+test('accepts a buyer-facing make when authoritative value adds an inventory taxonomy suffix', () => {
   const input = {
     aiResult: { finalTitle: '2012-2016 GMC Terrain Engine 2.4L LEA NU6 1617747',
       selectedApplicationScope: { yearRange: '2012-2016', make: 'GMC Truck', model: 'Terrain',
@@ -241,8 +294,8 @@ test('requires the resolved authoritative make unless configuration supplies an 
     } },
     ruleResolution: {}
   };
-  const rejected = validateV3Preservation(input);
-  assert.equal(rejected.violations.some(item => item.checkId === 'authoritative-make-preservation'), true);
+  const displayAccepted = validateV3Preservation(input);
+  assert.equal(displayAccepted.violations.some(item => item.checkId === 'authoritative-make-preservation'), false);
 
   input.ruleResolution.terminologyRules = [{ sourceTerm: 'GMC Truck', replacementTerm: 'GMC' }];
   const accepted = validateV3Preservation(input);
@@ -265,7 +318,7 @@ test('selected application make outranks a conflicting structured make from anot
   assert.equal(result.advisories.some(item => item.checkId === 'authoritative-make-conflict'), true);
 });
 
-test('does not treat an unselected conditional terminology branch as an authorized make equivalent', () => {
+test('inventory taxonomy display normalization does not depend on a conditional terminology branch', () => {
   const result = validateV3Preservation({
     aiResult: { finalTitle: '2012-2016 GMC Terrain Engine 1617747',
       selectedApplicationScope: { yearRange: '2012-2016', make: 'GMC Truck', model: 'Terrain',
@@ -277,7 +330,7 @@ test('does not treat an unselected conditional terminology branch as an authoriz
     ruleResolution: { terminologyRules: [{ sourceTerm: 'GMC Truck', whenVerified: 'GMC',
       fallback: 'GMC Truck' }] }
   });
-  assert.equal(result.violations.some(item => item.checkId === 'authoritative-make-preservation'), true);
+  assert.equal(result.violations.some(item => item.checkId === 'authoritative-make-preservation'), false);
 });
 
 test('normalizes a false NO_SPACE reason only for a nonmaterial evidenced fact', () => {
@@ -402,7 +455,65 @@ test('shared exclusion remains blocking when omission broadens selectable compat
     eligibleApplications: [{ id: 'app', startYear: 2014, endYear: 2015,
       evidence: '2014-2015 Lexus GS350 power window switch without blind spot alert' }]
   });
+  assert.equal(result.violations.some(item => item.checkId === 'missing-shared-exclusion'), false);
+  assert.equal(result.advisories.some(item => item.checkId === 'missing-shared-exclusion'), true);
+});
+
+test('AI-declared buyer-critical shared exclusion remains blocking when omitted', () => {
+  const result = validate({ finalTitle: '2014-2015 Lexus GS350 Power Window Switch 1627036',
+    selectedApplicationScope: { yearRange: '2014-2015', make: 'Lexus', model: 'GS350',
+      productIdentity: 'Power Window Switch', applicationIds: ['app'] },
+    optionalFacts: [{ id: 'blind-spot', detail: 'Without blind spot alert',
+      titleText: 'Without Blind Spot Alert', included: true, materiality: 'BUYER_CRITICAL' }] }, {
+    eligibleApplications: [{ id: 'app', startYear: 2014, endYear: 2015,
+      evidence: '2014-2015 Lexus GS350 power window switch without blind spot alert' }]
+  });
   assert.equal(result.violations.some(item => item.checkId === 'missing-shared-exclusion'), true);
+});
+
+test('rejects a coherent supported expansion without an explicit expansion policy', () => {
+  const result = validate({ finalTitle: '2003-2005 Mercedes-Benz C240 Window Switch 12345',
+    selectedApplicationScope: { yearRange: '2003-2005', make: 'Mercedes-Benz', model: 'C240',
+      productIdentity: 'Window Switch', applicationIds: ['app'] }, optionalFacts: [] }, {
+    preferredYearScope: '2003', advertisedModelHint: 'C240', eligibleApplications: [
+      { id: 'app', startYear: 2003, endYear: 2005,
+        evidence: '2003-2005 Mercedes-Benz C240 window switch' }
+    ]
+  });
+  assert.equal(result.violations.some(item => item.checkId === 'advertised-scope-preservation'), true);
+});
+
+test('accepts buyer-facing make without an inventory taxonomy suffix when selected evidence supports it', () => {
+  const result = validateV3Preservation({
+    aiResult: { finalTitle: '2009-2010 Ford F-150 Sun Visor 12345',
+      selectedApplicationScope: { yearRange: '2009-2010', make: 'Ford Truck', model: 'F150',
+        productIdentity: 'Sun Visor', applicationIds: ['app'] }, optionalFacts: [] },
+    promptArtifact: { userPayload: {
+      canonicalListingContext: { vehicle: { eligibleApplications: [
+        { id: 'app', startYear: 2009, endYear: 2010, evidence: '2009-2010 Ford F-150 sun visor' }
+      ] } },
+      resolvedListing: { authoritativeValues: { brandMake: { value: 'Ford Truck' } } }
+    } }, ruleResolution: {}
+  });
+  assert.equal(result.violations.some(item => item.checkId === 'authoritative-make-preservation'), false);
+  assert.equal(result.violations.some(item => item.checkId === 'selected-model-application'), false);
+  assert.equal(result.violations.some(item => item.checkId === 'selected-make-application'), false);
+});
+
+test('does not accept a short numeric model from an unrelated application number', () => {
+  const result = validateV3Preservation({
+    aiResult: { finalTitle: '2015 Mazda 5 Control Module 5 Speed 12345',
+      selectedApplicationScope: { yearRange: '2015', make: 'Mazda', model: '5',
+        productIdentity: 'Control Module', applicationIds: ['app'] }, optionalFacts: [] },
+    promptArtifact: { userPayload: {
+      canonicalListingContext: { vehicle: { eligibleApplications: [
+        { id: 'app', startYear: 2015, endYear: 2015,
+          evidence: '2015 Mazda CX-5 control module 5 speed' }
+      ] } },
+      resolvedListing: { authoritativeValues: { brandMake: { value: 'Mazda' } } }
+    } }, ruleResolution: {}
+  });
+  assert.equal(result.violations.some(item => item.checkId === 'selected-model-application'), true);
 });
 
 test('AI-declared atomic qualifier cannot be flattened across only part of selected scope', () => {
