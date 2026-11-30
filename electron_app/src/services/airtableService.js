@@ -306,7 +306,7 @@ class AirtableService {
 
     const data = await this.request('GET', `/${encodeURIComponent(this.categoryTable)}`, {
       params: {
-        filterByFormula: `{IPN Prefix}=${prefixText}`
+        filterByFormula: `{IPN Prefix}="${prefixText}"`
       }
     });
 
@@ -322,7 +322,7 @@ class AirtableService {
     if (!prefixText) return [];
     const data = await this.request('GET', `/${encodeURIComponent(this.categoryTable)}`, {
       params: {
-        filterByFormula: `{IPN Prefix}=${prefixText}`
+        filterByFormula: `{IPN Prefix}="${prefixText}"`
       }
     });
     return data?.records || [];
@@ -330,16 +330,18 @@ class AirtableService {
 
   async fetchCategoryRecordsByPrefixAndIdentifier(ipnPrefix, identifier) {
     const prefixText = String(ipnPrefix || '').trim();
-    const targetRaw = String(identifier || '').trim().toLowerCase();
+    const normalizeIdentifier = value => String(value || '')
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ');
+    const targetRaw = normalizeIdentifier(identifier);
     const target = targetRaw.replace(/^\d{2,4}\s*[-–]\s*/, '');
     if (!prefixText || !target) return [];
     const rows = await this.fetchCategoryRecordsByPrefix(prefixText);
     return rows.filter(record => {
       const fields = record?.fields || {};
-      const a = String(fields['Category Identifier / Conditions & Options'] || '')
-        .trim()
-        .toLowerCase();
-      const b = String(fields['Conditions & Options'] || '').trim().toLowerCase();
+      const a = normalizeIdentifier(fields['Category Identifier / Conditions & Options']);
+      const b = normalizeIdentifier(fields['Conditions & Options']);
       return a === target || b === target;
     });
   }
